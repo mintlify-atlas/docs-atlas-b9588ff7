@@ -1,0 +1,228 @@
+---
+title: "Installation"
+description: "Install DeepSpeed via pip, verify your environment with ds_report, and configure optional pre-compiled ops."
+---
+
+## Requirements
+
+Before installing DeepSpeed, make sure you have:
+
+- **Python** 3.8–3.12
+- **PyTorch** installed (version 1.9 or later; the latest stable release is recommended). PyTorch must be installed _before_ DeepSpeed.
+- A **CUDA or ROCm compiler** (`nvcc` or `hipcc`) for building C++/CUDA extensions. These are compiled just-in-time by default, so you don't need them at install time — only when a feature that uses compiled ops is first run.
+
+<Tip>
+  If you are only running on CPU (no GPU), DeepSpeed still installs and works, but compiled ops are unavailable. Run `ds_report` to see what's supported in your environment.
+</Tip>
+
+## Install via pip
+
+The recommended way to install DeepSpeed is from PyPI:
+
+```bash
+pip install deepspeed
+```
+
+This installs the latest release. C++/CUDA extensions (ops) are compiled just-in-time using PyTorch's JIT extension loader and [ninja](https://ninja-build.org/) the first time each op is needed.
+
+## Verify your installation
+
+After installing, run the DeepSpeed environment report to confirm everything is working and to see which ops your machine supports:
+
+```bash
+ds_report
+```
+
+The report shows your PyTorch version, CUDA version, and the compatibility status of every DeepSpeed op. Use this output when debugging installation or compatibility problems.
+
+```bash
+# Alternatively, run it as a Python module
+python -m deepspeed.env_report
+```
+
+## Pre-installing ops
+
+By default, ops are compiled on first use. If you want to pre-compile all ops at install time (to avoid the JIT delay at training startup), set `DS_BUILD_OPS=1`:
+
+```bash
+DS_BUILD_OPS=1 pip install deepspeed
+```
+
+DeepSpeed will only install ops that are compatible with your machine. To speed up the build with parallel compilation:
+
+```bash
+DS_BUILD_OPS=1 pip install deepspeed --global-option="build_ext" --global-option="-j8"
+```
+
+Adjust `-j8` to match the number of CPU cores you want to use for the build.
+
+### Pre-installing specific ops
+
+You can also pre-install individual ops by name. For example, to install only the `FusedAdam` op:
+
+```bash
+DS_BUILD_FUSED_ADAM=1 pip install deepspeed
+```
+
+Available `DS_BUILD_*` flags:
+
+| Flag | Op |
+|---|---|
+| `DS_BUILD_OPS=1` | All ops |
+| `DS_BUILD_AIO=1` | Asynchronous NVMe I/O |
+| `DS_BUILD_CPU_ADAM=1` | CPUAdam optimizer |
+| `DS_BUILD_CPU_LION=1` | CPULion optimizer |
+| `DS_BUILD_CPU_ADAGRAD=1` | CPUAdagrad optimizer |
+| `DS_BUILD_FUSED_ADAM=1` | FusedAdam (from NVIDIA Apex) |
+| `DS_BUILD_FUSED_LION=1` | FusedLion |
+| `DS_BUILD_FUSED_LAMB=1` | FusedLamb |
+| `DS_BUILD_QUANTIZER=1` | Quantizer |
+| `DS_BUILD_TRANSFORMER=1` | Transformer kernel |
+| `DS_BUILD_TRANSFORMER_INFERENCE=1` | Transformer inference kernel |
+| `DS_BUILD_SPARSE_ATTN=1` | Sparse attention |
+| `DS_BUILD_RANDOM_LTD=1` | Random layer token dropping |
+
+### Building a binary wheel
+
+To build a wheel for distribution across multiple machines with the same GPU type and software stack:
+
+```bash
+DS_BUILD_OPS=1 python -m build --wheel --no-isolation \
+  --config-setting="--build-option=build_ext" \
+  --config-setting="--build-option=-j8"
+```
+
+The wheel will be in `dist/`. Install it on other machines with `pip install dist/<wheel>.whl`.
+
+## Installing from source
+
+Clone the repository and install in JIT mode (fast, no C++ compilation at install time):
+
+```bash
+git clone https://github.com/deepspeedai/DeepSpeed.git
+cd DeepSpeed
+pip install .
+```
+
+For multi-node installs, use the provided `install.sh` script, which builds a wheel locally and copies it to all nodes in your hostfile:
+
+```bash
+bash install.sh --hostfile /path/to/hostfile
+```
+
+### Virtual environment tip
+
+If you use multiple virtual environments, cached JIT-compiled extensions may conflict between environments (different Python or CUDA versions). Override the cache location to avoid this:
+
+```bash
+TORCH_EXTENSIONS_DIR=./torch-extensions deepspeed train.py ...
+```
+
+Or set `TORCH_EXTENSIONS_DIR` permanently in your virtual environment's activation script.
+
+## Windows
+
+DeepSpeed supports many training and inference features on Windows. Note that async I/O (AIO) and GDS are not supported on Windows.
+
+<Steps>
+  <Step title="Install PyTorch">
+    Install PyTorch 2.3 or later with CUDA 12.1 (or your preferred version) from [pytorch.org](https://pytorch.org/).
+  </Step>
+  <Step title="Install Visual C++ build tools">
+    Install Visual Studio 2022 C++ x64/x86 build tools from the [Visual Studio downloads page](https://visualstudio.microsoft.com/downloads/).
+  </Step>
+  <Step title="Launch an elevated console">
+    Open the **Developer Command Prompt for Visual Studio 2022** with Administrator permissions. This is required to create the symlink folders DeepSpeed needs.
+  </Step>
+  <Step title="Build the wheel">
+    Run the Windows build script from the repository root:
+
+    ```batch
+    build_win.bat
+    ```
+
+    The wheel will be placed in the `dist/` folder.
+  </Step>
+  <Step title="Install the wheel">
+    ```bash
+    pip install dist/<wheel>.whl
+    ```
+  </Step>
+</Steps>
+
+## Hardware-specific notes
+
+<Tabs>
+  <Tab title="NVIDIA">
+    DeepSpeed is most thoroughly tested on NVIDIA Pascal, Volta, Ampere, and Hopper GPUs. No extra configuration is needed beyond a working CUDA installation.
+
+    If you see this error at runtime:
+
+    ```
+    RuntimeError: CUDA error: no kernel image is available for execution on the device
+    ```
+
+    The compiled extension doesn't include your GPU's compute capability. Fix it by setting `TORCH_CUDA_ARCH_LIST` at install time:
+
+    ```bash
+    TORCH_CUDA_ARCH_LIST="7.5;8.0;8.6" pip install deepspeed
+    ```
+
+    Find your GPU's compute capability at [developer.nvidia.com/cuda-gpus](https://developer.nvidia.com/cuda-gpus).
+  </Tab>
+  <Tab title="AMD (ROCm)">
+    DeepSpeed supports AMD MI100 and MI200 GPUs via ROCm. Use the official ROCm-enabled Docker images for the most reliable setup:
+
+    ```bash
+    docker pull deepspeed/rocm501:ds060_pytorch110
+    ```
+
+    When installing from source on ROCm, DeepSpeed automatically hipifies CUDA extensions. Install PyTorch with ROCm support first, then install DeepSpeed as normal.
+  </Tab>
+  <Tab title="Intel Gaudi">
+    Intel Gaudi 2 (HPU) is supported and upstream-validated. Install the Intel Gaudi software stack first, then install DeepSpeed:
+
+    ```bash
+    pip install deepspeed
+    ```
+
+    See the [accelerator setup guide](https://www.deepspeed.ai/tutorials/accelerator-setup-guide/) for Gaudi-specific configuration.
+  </Tab>
+  <Tab title="Intel XPU">
+    Intel Data Center GPU Max series (XPU) is supported and upstream-validated. Install the Intel oneAPI toolkit and the appropriate PyTorch XPU build, then install DeepSpeed normally.
+  </Tab>
+  <Tab title="Huawei Ascend">
+    Huawei Ascend NPU support is contributor-validated. Install the CANN toolkit and the Ascend-compatible PyTorch build first, then install DeepSpeed.
+  </Tab>
+</Tabs>
+
+## Common issues
+
+### CUDA version mismatch
+
+If you see:
+
+```
+Exception: DeepSpeed Op Builder: Installed CUDA version X.Y does not match
+the version torch was compiled with Z.W
+```
+
+Your system CUDA (`nvcc --version`) and the CUDA version PyTorch was compiled against (`python -c "import torch; print(torch.version.cuda)"`) don't match. The major version must match. Update either your CUDA installation or your PyTorch version.
+
+To skip the check temporarily (not recommended for production):
+
+```bash
+DS_SKIP_CUDA_CHECK=1 deepspeed train.py ...
+```
+
+### Ninja not found
+
+DeepSpeed uses [ninja](https://ninja-build.org/) to JIT-compile ops. If it's missing:
+
+```bash
+pip install ninja
+```
+
+### Feature-specific dependencies
+
+Some features require additional Python packages. See the [requirements directory](https://github.com/deepspeedai/DeepSpeed/tree/master/requirements) for per-feature dependency files. You can also run `ds_report` to see if any system-level packages are missing for the features you need.

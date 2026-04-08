@@ -1,0 +1,393 @@
+---
+title: "Sequence Parallelism"
+description: "Train on sequences of millions of tokens using DeepSpeed-Ulysses sequence parallelism, Arctic Long Sequence Training (ALST), and Ulysses-Offload."
+---
+
+Standard data parallelism and model parallelism distribute work across the batch or model dimension. For very long sequences — hundreds of thousands to millions of tokens — the sequence dimension itself becomes the bottleneck: a single sequence's attention matrix may not fit in GPU memory at all.
+
+**Sequence Parallelism** addresses this by partitioning the sequence dimension across GPUs, so each rank processes only a slice of every sequence. DeepSpeed provides two complementary systems:
+
+1. **DeepSpeed-Ulysses** — All-to-All communication to distribute attention heads across sequence-parallel ranks, integrating natively with HuggingFace Transformers.
+2. **Arctic Long Sequence Training (ALST)** — A collection of memory-saving techniques that push sequence lengths even further on top of Ulysses.
+
+---
+
+## DeepSpeed-Ulysses for HuggingFace Transformers
+
+### How It Works
+
+Each GPU in the sequence-parallel group holds a contiguous slice of the input sequence. Before the attention computation, an **All-to-All** communication gathers all sequence positions for a subset of attention heads on each GPU. After attention, another All-to-All redistributes back to the sequence-partitioned layout. This means:
+
+- Memory for Q/K/V matrices scales with `seq_len / sp_size` per GPU
+- Attention computation per GPU scales as `O((seq_len / sp_size)^2)`
+- Communication volume grows as `O(seq_len * hidden / sp_size)`
+
+### Configuration
+
+Add `sequence_parallel_size` to your DeepSpeed config:
+
+```json
+{
+  "train_micro_batch_size_per_gpu": 1,
+  "zero_optimization": {
+    "stage": 3
+  },
+  "optimizer": {
+    "type": "Adam",
+    "params": { "lr": 1e-3 }
+  },
+  "sequence_parallel_size": 2
+}
+```
+
+`sequence_parallel_size` must evenly divide the number of GPUs, and the sequence length must be divisible by `sequence_parallel_size`.
+
+### Full Training Loop Example
+
+```python
+# train.py
+from deepspeed.runtime.sequence_parallel.ulysses_sp import (
+    UlyssesSPAttentionHF,
+    UlyssesSPDataLoaderAdapter,
+)
+from deepspeed.runtime.utils import move_to_device
+from deepspeed.utils import groups
+from transformers import AutoModelForCausalLM
+import deepspeed
+import deepspeed.comm as dist
+import torch
+
+model_name_or_path = "meta-llama/Llama-3.1-8B"
+seq_length = 131072         # 128K tokens
+sequence_parallel_size = 8  # 8-way sequence parallelism
+micro_batch_size = 1
+
+config_dict = {
+    "train_micro_batch_size_per_gpu": micro_batch_size,
+    "zero_optimization": {"stage": 3},
+    "optimizer": {"type": "Adam", "params": {"lr": 1e-5}},
+    "bf16": {"enabled": True},
+    "sequence_parallel_size": sequence_parallel_size,
+}
+
+dist.init_distributed(dist_backend="nccl", dist_init_required=True)
+
+# Step 1: Inject Ulysses attention into HF Transformers BEFORE from_pretrained
+mpu = UlyssesSPAttentionHF.register_with_transformers(
+    model_name_or_path=model_name_or_path,
+    core_attn_implementation="sdpa",
+    sequence_parallel_size=sequence_parallel_size,
+    micro_batch_size=micro_batch_size,
+    seq_length_is_variable=True,  # recalculate shapes per batch
+)
+
+# Step 2: Load model and initialize DeepSpeed
+model = AutoModelForCausalLM.from_pretrained(model_name_or_path)
+model_engine, _, _, _ = deepspeed.initialize(
+    config=config_dict,
+    model=model,
+    model_parameters=model.parameters(),
+    mpu=mpu,
+)
+
+# Step 3: Wrap the DataLoader to shard on the sequence dimension
+sp_group = groups._get_sequence_parallel_group()
+sp_world_size = groups._get_sequence_parallel_world_size()
+sp_rank = groups._get_sequence_parallel_rank()
+
+dl = torch.utils.data.DataLoader(dataset, batch_size=micro_batch_size, collate_fn=collate_fn)
+dl = UlyssesSPDataLoaderAdapter(
+    dl,
+    sp_rank=sp_rank,
+    sp_group=sp_group,
+    sp_world_size=sp_world_size,
+    device=model_engine.device,
+)
+
+# Step 4: Training loop with weighted loss aggregation
+for batch in dl:
+    batch = move_to_device(batch, model_engine.device)
+    outputs = model_engine(**batch)
+
+    shift_labels = batch["shift_labels"]
+    loss = model_engine.module.loss_function(
+        logits=outputs.logits,
+        labels=None,
+        shift_labels=shift_labels,
+        vocab_size=model_engine.module.config.vocab_size,
+    )
+
+    # Weighted aggregation across sequence-parallel ranks
+    losses_per_rank = torch.distributed.nn.functional.all_gather(loss, group=sp_group)
+    good_tokens = (shift_labels != -100).view(-1).sum()
+    good_tokens_per_rank = torch.distributed.nn.functional.all_gather(good_tokens, group=sp_group)
+    total_loss = sum(
+        losses_per_rank[r] * good_tokens_per_rank[r] for r in range(sp_world_size)
+    )
+    total_good_tokens = sum(good_tokens_per_rank)
+    loss = total_loss / max(total_good_tokens, 1)
+
+    model_engine.backward(loss)
+    model_engine.step()
+```
+
+```bash
+deepspeed --num_gpus 8 train.py
+```
+
+---
+
+## Key Components
+
+### UlyssesSPAttentionHF.register_with_transformers
+
+This call patches the attention implementation in HuggingFace Transformers with the Ulysses All-to-All wrapper. It must be called **before** `AutoModelForCausalLM.from_pretrained`.
+
+```python
+mpu = UlyssesSPAttentionHF.register_with_transformers(
+    model_name_or_path="meta-llama/Llama-3.1-8B",  # or an already-loaded model object
+    core_attn_implementation="sdpa",                 # "sdpa", "flash_attention_2", etc.
+    sequence_parallel_size=8,
+    micro_batch_size=1,
+    seq_length=131072,           # fixed seq length — skip if seq_length_is_variable=True
+    seq_length_is_variable=True, # recalculate per batch (recommended)
+)
+```
+
+It returns an `mpu` object encapsulating the NCCL process groups, which is passed to `deepspeed.initialize`.
+
+<Note>
+The sequence length of every batch must be divisible by `sequence_parallel_size`. This applies even when `seq_length_is_variable=True`.
+</Note>
+
+### UlyssesSPDataLoaderAdapter
+
+Wraps an existing DataLoader to:
+1. Shard each batch on the sequence dimension, giving each rank only its slice
+2. Pre-shift labels (required because cross-rank label shifting would lose boundary tokens)
+
+```python
+dl = UlyssesSPDataLoaderAdapter(
+    dl,
+    sp_rank=sp_rank,
+    sp_group=sp_group,
+    sp_world_size=sp_world_size,
+    device=model_engine.device,
+)
+```
+
+The adapter replaces `labels` in the batch with `shift_labels` (already shifted by one position globally), which is why the training loop passes `shift_labels` directly to `loss_function`.
+
+### Why Labels Must Be Pre-Shifted
+
+Without pre-shifting, each rank would shift labels independently, losing the boundary token between adjacent shards:
+
+```
+# Without pre-shifting (WRONG — rank 0 loses token 5):
+Rank 0 input:    [1 2 3 4]    Rank 1 input:    [5 6 7 8]
+Rank 0 shifted:  [2 3 4 -100] Rank 1 shifted:  [6 7 8 -100]
+
+# With pre-shifting (CORRECT):
+Rank 0 input:    [1 2 3 4]    Rank 1 input:    [5 6 7 8]
+Rank 0 shifted:  [2 3 4 5]    Rank 1 shifted:  [6 7 8 -100]
+```
+
+---
+
+## Integration with ZeRO
+
+Sequence parallelism composes naturally with ZeRO stages 1, 2, and 3:
+
+<Tabs>
+  <Tab title="Ulysses + ZeRO-3">
+    ```json
+    {
+      "train_micro_batch_size_per_gpu": 1,
+      "zero_optimization": {
+        "stage": 3,
+        "overlap_comm": true,
+        "contiguous_gradients": true
+      },
+      "bf16": { "enabled": true },
+      "sequence_parallel_size": 8
+    }
+    ```
+    Best for large models where parameters must be sharded. ZeRO-3 shards parameters and sequence parallelism shards the sequence — both reduce per-GPU memory.
+  </Tab>
+  <Tab title="Ulysses + ZeRO-2">
+    ```json
+    {
+      "train_micro_batch_size_per_gpu": 2,
+      "zero_optimization": {
+        "stage": 2,
+        "overlap_comm": true
+      },
+      "bf16": { "enabled": true },
+      "sequence_parallel_size": 4
+    }
+    ```
+    Lower communication overhead than ZeRO-3 when the model fits in aggregate GPU memory.
+  </Tab>
+</Tabs>
+
+---
+
+## Arctic Long Sequence Training (ALST)
+
+ALST is a set of techniques built on top of Ulysses to extend sequence lengths further — enabling Llama-8B to train on **500K tokens on a single H100** and up to **15M tokens on 4 nodes**.
+
+The techniques are:
+
+| Technique | Memory Saved | Notes |
+|-----------|-------------|-------|
+| Activation checkpoint offload to CPU | Large | Blocks on CPU copy (negligible for long seqs) |
+| Tiled MLP computation | Large | Avoids materializing full hidden-state tensors |
+| Tiled loss computation | Large | Avoids materializing full logit tensors |
+| Liger Kernel | Large | Fused kernels for attention and loss |
+| `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` | Moderate | Reduces memory fragmentation |
+
+### Tiled Loss Computation
+
+For very long sequences, the logit tensor alone (`seq_len × vocab_size`) can consume tens of gigabytes. Tiled computation chunks the loss over segments of the sequence:
+
+```python
+from deepspeed.runtime.sequence_parallel.ulysses_sp import sequence_tiled_compute
+
+def loss_fn(hidden_states, shift_labels, model, vocab_size):
+    logits = model.lm_head(hidden_states)
+    return model.loss_function(logits=logits, labels=shift_labels, vocab_size=vocab_size)
+
+outputs = model(**batch, use_cache=False)
+hidden_states = outputs.last_hidden_state
+
+total_loss_sum = sequence_tiled_compute(
+    loss_fn,
+    seqlen=shift_labels.shape[1],
+    num_shards=4,
+    kwargs_to_shard=dict(
+        hidden_states=hidden_states,
+        shift_labels=batch["shift_labels"],
+    ),
+    kwargs_to_pass=dict(model=model, vocab_size=model.config.vocab_size),
+    grad_requiring_tensor_key="hidden_states",
+    compute_params=[model.lm_head.weight],
+    output_unshard_dimension=0,
+    output_reduction="sum",
+)
+total_good_items = (shift_labels != -100).squeeze().sum()
+loss = total_loss_sum / max(total_good_items, 1)
+```
+
+### Tiled MLP Computation
+
+Patch the MLP forward to process the sequence in tiles, reducing the peak activation footprint:
+
+```python
+import math
+import torch
+import deepspeed.comm as dist
+from deepspeed.runtime.sequence_parallel.ulysses_sp import TiledMLP
+from transformers.models.llama import modeling_llama
+
+def tiled_mlp_forward(self, x):
+    bs, seqlen, hidden = x.shape
+    num_shards = math.ceil(seqlen / hidden)
+
+    # Ensure all ranks use the same number of shards (required for ZeRO-3)
+    tensor = torch.tensor(num_shards, device=x.device)
+    dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+    num_shards = tensor.item()
+
+    compute_params = [self.down_proj.weight, self.gate_proj.weight, self.up_proj.weight]
+
+    def mlp_forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    return TiledMLP.apply(mlp_forward, self, x, num_shards, compute_params)
+
+# Monkey-patch Llama MLP
+modeling_llama.LlamaMLP.forward = tiled_mlp_forward
+```
+
+<Warning>
+All ranks in the ZeRO-3 group must run the same number of MLP shards. If one rank runs fewer shards, it stops participating in ZeRO-3 parameter fetches and causes a deadlock. Always use `all_reduce(MAX)` to synchronize `num_shards`.
+</Warning>
+
+### Activation Checkpoint Offload to CPU
+
+Standard activation checkpointing recomputes activations during the backward pass to save GPU memory. CPU offload goes further by moving checkpointed activations to CPU RAM:
+
+```python
+from arctic_training.monkey_patches import monkey_patch_checkpoint_function_with_cpu_offload
+monkey_patch_checkpoint_function_with_cpu_offload()
+```
+
+This is currently a blocking copy (the GPU waits for the CPU transfer) but at very long sequence lengths the compute dominates, making the blocking copy negligible.
+
+### Memory Allocator Configuration
+
+Set this environment variable before launching to reduce memory fragmentation:
+
+```bash
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+```
+
+This allows PyTorch's CUDA allocator to expand existing segments rather than allocating new ones, which is critical when activations and intermediate tensors vary significantly in size across sequence length tiers.
+
+---
+
+## Performance Characteristics
+
+<Tabs>
+  <Tab title="Throughput scaling">
+
+    Ulysses achieves near-linear scaling in sequence length for fixed GPU count because the All-to-All communication volume grows as `O(seq_len * d_model / sp_size)` — proportional to the compute already being done.
+
+    For a Llama-8B model:
+    | Setup | Max Seq Length |
+    |-------|----------------|
+    | 1x H100, no SP | ~32K tokens |
+    | 1x H100, Ulysses+ALST | ~500K tokens |
+    | 8x H100 (1 node), Ulysses+ALST | ~3.7M tokens |
+    | 32x H100 (4 nodes), Ulysses+ALST | ~15M tokens |
+
+  </Tab>
+  <Tab title="Communication pattern">
+
+    Each sequence-parallel step performs two All-to-All operations per attention layer:
+
+    1. **Pre-attention All-to-All**: Transpose from `(sp_size, seq/sp, heads/sp, d)` → `(1, seq, heads/sp, d)` on each rank
+    2. **Post-attention All-to-All**: Transpose back to `(sp_size, seq/sp, heads/sp, d)`
+
+    Total communication per attention layer: `2 × batch × seq × d_model × sizeof(dtype)` bytes.
+
+  </Tab>
+</Tabs>
+
+---
+
+## Compatibility Notes
+
+<Accordion title="PyTorch < 2.3 backward pass issue">
+
+On PyTorch versions older than 2.3, `torch.distributed.all_gather` has a known backward pass bug when `sequence_parallel_size < world_size`. Symptom: `IndexError: tuple index out of range` during backward.
+
+**Workaround**: Use a weighted `all_reduce` instead of `all_gather` for loss aggregation. See the [regression test case](https://github.com/deepspeedai/DeepSpeed/blob/master/tests/unit/sequence_parallelism/test_ulysses.py) for an example.
+
+</Accordion>
+
+<Accordion title="Megatron-DeepSpeed (older Ulysses)">
+
+There is an older version of DeepSpeed-Ulysses that works only with Megatron-DeepSpeed. It uses a different integration path and does not support HuggingFace Transformers directly. See the [ds-sequence tutorial](https://www.deepspeed.ai/tutorials/ds-sequence/) for details on that version.
+
+The HuggingFace-native Ulysses described on this page (`UlyssesSPAttentionHF`) is the recommended approach for new projects.
+
+</Accordion>
+
+<Accordion title="Variable-length batches">
+
+Set `seq_length_is_variable=True` (the default) in `register_with_transformers`. This causes `UlyssesSPAttentionHF` to recalculate tensor shapes on every forward call based on the incoming batch shape. The overhead per forward call is negligible.
+
+Each batch's sequence length must still be divisible by `sequence_parallel_size`. Pad to the nearest multiple if needed.
+
+</Accordion>

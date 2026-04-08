@@ -1,0 +1,267 @@
+---
+title: "Tensor Parallelism for Inference"
+description: "DeepSpeed-Inference splits transformer attention heads and feed-forward layers across multiple GPUs to reduce latency and fit large models in GPU memory."
+keywords: ["tensor parallelism", "model parallelism", "mp_size", "tp_size", "autotp", "injection policy", "multi-gpu", "multi-node"]
+---
+
+Tensor parallelism (TP) for inference partitions the weight matrices of each transformer layer across multiple GPUs. Attention heads are split column-wise across devices, and feed-forward matrices are split such that each GPU computes a partial result. An all-reduce synchronizes partial results after each parallelized layer. This reduces per-GPU memory usage and can significantly lower generation latency compared to a single-GPU setup.
+
+## What tensor parallelism does during inference
+
+For each transformer layer:
+
+1. **Attention:** The Q, K, V projection matrices are split by heads across GPUs. Each GPU computes attention for its subset of heads in parallel.
+2. **Feed-forward:** The first linear layer is split column-wise; the second is split row-wise. Each GPU handles a slice of the hidden dimension.
+3. **All-reduce:** Partial results from each GPU are summed before the next layer, keeping outputs consistent across the model.
+
+The result is that a model requiring 40 GB of GPU memory on one device can run on two 24 GB GPUs with tensor parallelism degree 2.
+
+## The `tp_size` parameter
+
+Tensor parallelism is configured through the `tensor_parallel` field in `init_inference()`:
+
+```python
+import deepspeed, torch
+
+ds_engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": 4},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+model = ds_engine.module
+```
+
+The `tp_size` must equal the number of processes launched (i.e., `WORLD_SIZE`). DeepSpeed creates the model-parallel process group automatically.
+
+<ParamField path="tensor_parallel.tp_size" type="int">
+  Number of GPUs to split the model across. Must match the number of processes. Default: `1`.
+</ParamField>
+
+<ParamField path="tensor_parallel.tp_grain_size" type="int">
+  MLP/lm_head tensor size granularity. GPU math libraries prefer tensor sizes that are multiples of 64. Default: `64`.
+</ParamField>
+
+<ParamField path="tensor_parallel.mpu" type="object">
+  A model parallelism unit (MPU) object implementing `get_{model,data}_parallel_{rank,group,world_size}()`. Used when integrating with Megatron-LM or other frameworks that manage their own process groups.
+</ParamField>
+
+<Note>
+The `mp_size` parameter at the top level of `init_inference()` is deprecated. Use `tensor_parallel={"tp_size": N}` instead.
+</Note>
+
+## Using tensor parallelism with HuggingFace models
+
+The typical pattern reads `LOCAL_RANK` and `WORLD_SIZE` from the environment set by the DeepSpeed launcher, then passes `world_size` as the TP degree:
+
+```python
+# tp-inference.py
+import os
+import torch
+import deepspeed
+from transformers import pipeline
+
+local_rank = int(os.getenv('LOCAL_RANK', '0'))
+world_size = int(os.getenv('WORLD_SIZE', '1'))
+
+pipe = pipeline(
+    'text-generation',
+    model='EleutherAI/gpt-neo-2.7B',
+    device=local_rank,
+)
+
+pipe.model = deepspeed.init_inference(
+    pipe.model,
+    tensor_parallel={"tp_size": world_size},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+
+output = pipe("DeepSpeed is", do_sample=True, min_length=50)
+
+if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+    print(output)
+```
+
+```bash
+deepspeed --num_gpus 4 tp-inference.py
+```
+
+DeepSpeed partitions the checkpoint (even if it was saved as a single file) across the 4 GPUs at load time. No modification to the model definition or checkpoint is needed.
+
+## AutoTP: automatic tensor parallelism
+
+Previously, enabling tensor parallelism for a model that lacked kernel injection support required providing an explicit `injection_policy` mapping each transformer block class to the names of specific linear layers. AutoTP removes this requirement for HuggingFace models.
+
+When `replace_with_kernel_inject=False` and no `injection_policy` is given, DeepSpeed automatically determines the correct injection policy at runtime:
+
+```python
+# AutoTP — no injection_policy required
+import os, torch, deepspeed, transformers
+
+local_rank = int(os.getenv('LOCAL_RANK', '0'))
+world_size = int(os.getenv('WORLD_SIZE', '1'))
+
+pipe = transformers.pipeline(
+    task="text2text-generation",
+    model="google/t5-v1_1-small",
+    device=local_rank,
+)
+
+pipe.model = deepspeed.init_inference(
+    pipe.model,
+    mp_size=world_size,
+    dtype=torch.float,
+    # No injection_policy needed — AutoTP handles it
+)
+
+output = pipe('Translate to French: Hello world')
+```
+
+AutoTP introspects the model graph and inserts the required all-reduce communication at the correct layer outputs.
+
+### Supported models for AutoTP
+
+The following model families have been tested with AutoTP:
+
+<AccordionGroup>
+  <Accordion title="Language models (decoder)">
+    bloom, codegen, codellama, falcon, gpt-j, gpt-neo, gpt-neox, llama, llama2, mistral, mixtral, mpt, openai, opt, phi, qwen, qwen2, qwen2-moe, qwen2.5, qwen3, starcode, xglm, yuan
+  </Accordion>
+  <Accordion title="Encoder-decoder models">
+    longt5, m2m_100, marian, mvp, pegasus, plbart, t5
+  </Accordion>
+  <Accordion title="Encoder models">
+    albert, arctic, baichuan, bert, bigbird_pegasus, camembert, chatglm2, chatglm3, deberta_v2, electra, ernie, esm, glm, luke, nezha, perceiver, reformer, roberta, roformer, splinter, xlm_roberta, yoso
+  </Accordion>
+</AccordionGroup>
+
+<Warning>
+The following models are **not** currently supported with AutoTP: `deberta`, `flaubert`, `fsmt`, `gpt2`, `led`, `longformer`, `xlm`, `xlnet`. For `gpt2` and `bloom`, use kernel injection (`replace_with_kernel_inject=True`) instead.
+</Warning>
+
+## Injection policy for custom models
+
+For models outside the supported AutoTP list, provide an explicit `injection_policy` that maps each transformer block class to the names of two linear layers:
+
+1. The attention output projection (output of the multi-head attention GeMM)
+2. The transformer output projection (output of the feed-forward GeMM)
+
+DeepSpeed inserts all-reduce operations after these layers to synchronize partial results.
+
+```python
+import deepspeed, torch
+from transformers.models.t5.modeling_t5 import T5Block
+
+pipe.model = deepspeed.init_inference(
+    pipe.model,
+    mp_size=world_size,
+    dtype=torch.float,
+    injection_policy={
+        T5Block: (
+            'SelfAttention.o',
+            'EncDecAttention.o',
+            'DenseReluDense.wo',
+        )
+    },
+)
+```
+
+The layer names in the tuple must be valid suffixes of module names as returned by `model.named_modules()`. DeepSpeed validates them at startup and raises a `ValueError` for any name that does not match.
+
+<Tip>
+To find the correct layer names, run `for name, _ in model.named_modules(): print(name)` and look for the attention output and MLP output linear layers in your transformer block.
+</Tip>
+
+## Multi-node inference
+
+For very large models that exceed the memory of a single node, tensor parallelism can span multiple nodes. Launch with the DeepSpeed multi-node launcher:
+
+```bash
+deepspeed --hostfile hostfile.txt --num_gpus 8 tp-inference.py
+```
+
+Where `hostfile.txt` lists the available nodes:
+
+```text
+node1 slots=8
+node2 slots=8
+```
+
+Set `tp_size` equal to `total_gpus` (e.g., 16 for 2 nodes × 8 GPUs). DeepSpeed will use NCCL for inter-node all-reduce communication.
+
+<Note>
+For multi-node inference, ensure NCCL is configured with a valid `NCCL_SOCKET_IFNAME` or `NCCL_IB_HCA` for your network interconnect. InfiniBand or NVLink significantly reduce all-reduce latency for large models.
+</Note>
+
+## Performance comparison
+
+The following results compare AutoTP against single-GPU inference for two large models on V100 SXM2 32 GB GPUs.
+
+### T5-11B latency and throughput
+
+| Configuration | Memory per GPU | Max batch size | Max throughput per GPU |
+|---|---|---|---|
+| 1 GPU (no TP) | 21.06 GB | 64 | 9.29 TFLOPS |
+| 2 GPU TP | 10.56 GB | 320 | 13.04 TFLOPS |
+| 4 GPU TP | 5.31 GB | 768 | 14.04 TFLOPS |
+
+### OPT-13B throughput
+
+| Configuration | Memory per GPU | Max batch size | Max throughput per GPU |
+|---|---|---|---|
+| 1 GPU (no TP) | 23.94 GB | 2 | 1.65 TFLOPS |
+| 2 GPU TP | 12.23 GB | 20 | 4.61 TFLOPS |
+| 4 GPU TP | 6.36 GB | 56 | 4.90 TFLOPS |
+
+Tensor parallelism offers two compounding benefits: each GPU holds less of the model (enabling larger batch sizes) and the per-token compute is parallelized (reducing latency).
+
+## Saving re-partitioned checkpoints
+
+When changing the TP degree from training to inference, DeepSpeed merges or splits checkpoint shards automatically. To avoid this overhead on subsequent runs, save a re-partitioned checkpoint:
+
+```python
+ds_engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": 4},
+    checkpoint="original_checkpoint.json",
+    save_mp_checkpoint_path="./checkpoints_tp4/",
+)
+```
+
+On the next launch, load the pre-partitioned checkpoint directly:
+
+```python
+ds_engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": 4},
+    checkpoint="./checkpoints_tp4/",
+)
+```
+
+## MoE tensor parallelism
+
+For Mixture-of-Experts (MoE) models, DeepSpeed combines tensor parallelism for the non-expert layers with expert parallelism for the expert layers. Set both `mp_size` (tensor slicing degree) and `moe_experts` (total expert count):
+
+```python
+import deepspeed, torch
+import torch.distributed as dist
+
+world_size = dist.get_world_size()
+num_experts = 128
+expert_parallel_size = min(world_size, num_experts)
+
+moe_model = get_moe_model(ep_size=expert_parallel_size)
+
+ds_engine = deepspeed.init_inference(
+    moe_model,
+    mp_size=tensor_slicing_size,
+    dtype=torch.float16,
+    moe_experts=num_experts,
+    checkpoint=checkpoint_path,
+    replace_with_kernel_inject=True,
+)
+model = ds_engine.module
+```
+
+If the number of GPUs exceeds the number of experts, DeepSpeed switches from expert parallelism to expert slicing, partitioning each expert's weight matrices across the available GPUs.

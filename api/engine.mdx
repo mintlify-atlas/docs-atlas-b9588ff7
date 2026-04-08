@@ -1,0 +1,326 @@
+---
+title: "DeepSpeedEngine"
+description: "The core runtime engine that wraps nn.Module for distributed DeepSpeed training."
+---
+
+`DeepSpeedEngine` is the central object returned by `deepspeed.initialize`. It wraps an `nn.Module` and provides distributed training primitives: mixed precision, gradient accumulation, ZeRO memory optimization, checkpointing, and more. You interact with it in place of the original model throughout the training loop.
+
+```python
+engine, optimizer, _, _ = deepspeed.initialize(model=model, config=ds_config)
+```
+
+The engine is a subclass of `torch.nn.Module`. The original model is accessible at `engine.module`.
+
+---
+
+## Training loop
+
+The standard training loop with DeepSpeedEngine follows a three-step pattern per micro-batch:
+
+```python
+for step, batch in enumerate(dataloader):
+    # 1. Forward pass
+    loss = engine(batch)
+
+    # 2. Backward pass
+    engine.backward(loss)
+
+    # 3. Optimizer step (includes gradient sync and LR scheduler step)
+    engine.step()
+```
+
+---
+
+## Core methods
+
+### forward
+
+```python
+engine.forward(*inputs, **kwargs)
+# Equivalently: engine(*inputs, **kwargs)
+```
+
+Executes the forward pass of the wrapped model. Handles mixed precision autocasting when enabled in config.
+
+**Arguments:**
+- `*inputs` — Variable-length positional inputs forwarded to the underlying model.
+- `**kwargs` — Variable-length keyword arguments forwarded to the underlying model.
+
+**Returns:** The model output (loss or any tensor), identical to calling the original `model.forward()`.
+
+---
+
+### backward
+
+```python
+engine.backward(loss, retain_graph=False, scale_wrt_gas=True)
+```
+
+Executes the backward pass on the loss tensor.
+
+<ParamField path="loss" type="torch.Tensor" required>
+  A scalar loss tensor on which to run backpropagation. For non-scalar outputs, call `.backward()` directly on the output tensor.
+</ParamField>
+
+<ParamField path="retain_graph" type="bool" default="False">
+  Whether to retain the computation graph after the backward pass. Passed directly to `loss.backward()`.
+</ParamField>
+
+<ParamField path="scale_wrt_gas" type="bool" default="True">
+  Whether to scale gradients and the return value by the number of gradient accumulation steps (`gradient_accumulation_steps` in config). Disable when managing loss scaling manually.
+</ParamField>
+
+**Returns:** The loss scaled by gradient accumulation steps (or unscaled if `scale_wrt_gas=False`).
+
+<Note>
+  `engine.backward()` automatically handles loss scaling for fp16 and bf16 training. Do not call `loss.backward()` directly when using the engine.
+</Note>
+
+---
+
+### step
+
+```python
+engine.step(lr_kwargs=None)
+```
+
+Executes the weight update step after the forward and backward passes. This method handles:
+
+- Gradient synchronization across data-parallel ranks
+- Gradient clipping (when `gradient_clipping` is set in config)
+- Optimizer parameter update
+- Learning rate scheduler step
+- Gradient accumulation (the update is only applied at accumulation boundaries)
+
+<ParamField path="lr_kwargs" type="dict">
+  Optional keyword arguments forwarded to the learning rate scheduler's `step()` method.
+</ParamField>
+
+<Note>
+  `step()` must be called by **all** processes, not just rank 0. The actual weight update only occurs at gradient accumulation boundaries; in other micro-steps the call is a lightweight no-op.
+</Note>
+
+---
+
+### save_checkpoint
+
+```python
+engine.save_checkpoint(
+    save_dir,
+    tag=None,
+    client_state={},
+    save_latest=True,
+    exclude_frozen_parameters=False,
+)
+```
+
+Save a training checkpoint including model weights, optimizer states, and learning rate scheduler states.
+
+<ParamField path="save_dir" type="str" required>
+  Directory where the checkpoint is saved.
+</ParamField>
+
+<ParamField path="tag" type="str">
+  A unique string identifier for this checkpoint. Defaults to `"global_step{N}"` where `N` is `engine.global_steps`. The tag must be identical across all ranks.
+</ParamField>
+
+<ParamField path="client_state" type="dict" default="{}">
+  An arbitrary state dictionary from user code (e.g., epoch, best metric). Retrieved from `load_checkpoint` as `client_state`.
+</ParamField>
+
+<ParamField path="save_latest" type="bool" default="True">
+  When `True`, writes a `latest` file pointing to the most recently saved checkpoint tag.
+</ParamField>
+
+<ParamField path="exclude_frozen_parameters" type="bool" default="False">
+  When `True`, frozen parameters (those with `requires_grad=False`) are excluded from the saved state.
+</ParamField>
+
+<Warning>
+  `save_checkpoint` must be called by **all processes**, not just rank 0. Each process saves its own optimizer partition and optimizer states. Calling this from only rank 0 will cause a hang.
+</Warning>
+
+---
+
+### load_checkpoint
+
+```python
+engine.load_checkpoint(
+    load_dir,
+    tag=None,
+    load_module_strict=True,
+    load_optimizer_states=True,
+    load_lr_scheduler_states=True,
+    load_module_only=False,
+    custom_load_fn=None,
+)
+```
+
+Load a training checkpoint from disk.
+
+<ParamField path="load_dir" type="str" required>
+  Directory from which to load the checkpoint.
+</ParamField>
+
+<ParamField path="tag" type="str">
+  The checkpoint tag to load. When `None`, DeepSpeed reads the tag from a `latest` file in `load_dir`.
+</ParamField>
+
+<ParamField path="load_module_strict" type="bool" default="True">
+  Enforce that the keys in the checkpoint `state_dict` exactly match the model's `state_dict`. Passed to `module.load_state_dict(strict=...)`.
+</ParamField>
+
+<ParamField path="load_optimizer_states" type="bool" default="True">
+  Load optimizer states (e.g., Adam momentum and variance buffers) from the checkpoint.
+</ParamField>
+
+<ParamField path="load_lr_scheduler_states" type="bool" default="True">
+  Load learning rate scheduler states from the checkpoint.
+</ParamField>
+
+<ParamField path="load_module_only" type="bool" default="False">
+  Load only the model weights, skipping optimizer and scheduler states. Useful for warm-starting from a pre-trained model.
+</ParamField>
+
+<ParamField path="custom_load_fn" type="Callable">
+  An optional custom function used to load the model module.
+</ParamField>
+
+**Returns:** A tuple `(load_path, client_state)`.
+- `load_path` — Path of the loaded checkpoint. `None` if loading failed.
+- `client_state` — The user-supplied state dict that was saved via `save_checkpoint(client_state=...)`.
+
+<Warning>
+  Under ZeRO stage 3, you cannot call `load_checkpoint()` immediately after `save_checkpoint()` without reinitializing the engine. Parameters are partitioned after saving, and `load_checkpoint` expects an unpartitioned model.
+</Warning>
+
+---
+
+## Gradient accumulation
+
+DeepSpeed manages gradient accumulation automatically using the `gradient_accumulation_steps` setting in the config. The engine tracks micro-steps internally and only triggers a weight update at accumulation boundaries.
+
+```python
+# engine.step() is a no-op for micro-steps before the boundary,
+# and triggers a full update + gradient sync at the boundary.
+for micro_batch in micro_batches:
+    loss = engine(micro_batch)
+    engine.backward(loss)
+    engine.step()
+```
+
+### is_gradient_accumulation_boundary
+
+```python
+engine.is_gradient_accumulation_boundary() -> bool
+```
+
+Returns `True` when the current micro-step is the last in a gradient accumulation cycle, meaning a weight update will occur on the next `engine.step()` call.
+
+### set_gradient_accumulation_boundary
+
+```python
+engine.set_gradient_accumulation_boundary(is_boundary: bool)
+```
+
+Manually override the gradient accumulation boundary state. Use this when you need to control exactly which micro-step triggers an update:
+
+```python
+engine.set_gradient_accumulation_boundary(False)
+for i in range(gradient_accumulation_steps - 1):
+    loss = engine(micro_batch[i])
+    engine.backward(loss)
+    engine.step()
+
+engine.set_gradient_accumulation_boundary(True)
+loss = engine(micro_batch[-1])
+engine.backward(loss)
+engine.step()
+```
+
+---
+
+## Accessing the wrapped model
+
+The original `nn.Module` is always accessible at `engine.module`:
+
+```python
+engine, _, _, _ = deepspeed.initialize(model=model, config=config)
+
+# Access the original model
+original_model = engine.module
+
+# Iterate parameters directly
+for name, param in engine.module.named_parameters():
+    print(name, param.shape)
+```
+
+<Note>
+  When using ZeRO stage 3, parameters accessed via `engine.module` are in their partitioned state. Use `deepspeed.zero.GatheredParameters` to access full parameter tensors.
+</Note>
+
+---
+
+## Mixed precision
+
+DeepSpeed handles mixed precision automatically based on the `fp16` or `bf16` sections of the config:
+
+```json
+{
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 0,
+    "loss_scale_window": 1000,
+    "initial_scale_power": 16,
+    "hysteresis": 2,
+    "min_loss_scale": 1
+  }
+}
+```
+
+The engine applies loss scaling, gradient unscaling, and overflow detection internally. No changes are required in the training loop.
+
+### Useful mixed precision properties
+
+```python
+engine.fp16_enabled()       # bool: fp16 enabled
+engine.bfloat16_enabled()   # bool: bf16 enabled
+engine.amp_enabled()        # bool: APEX AMP enabled
+```
+
+---
+
+## Key properties
+
+| Property | Type | Description |
+|---|---|---|
+| `engine.module` | `nn.Module` | The original wrapped model |
+| `engine.optimizer` | `Optimizer` | The (possibly wrapped) optimizer |
+| `engine.lr_scheduler` | `_LRScheduler` | The learning rate scheduler |
+| `engine.global_steps` | `int` | Number of optimizer steps taken |
+| `engine.global_samples` | `int` | Number of samples processed |
+| `engine.micro_steps` | `int` | Number of micro-steps since last optimizer step |
+| `engine.skipped_steps` | `int` | Steps skipped due to gradient overflow (fp16) |
+| `engine.gradient_accumulation_steps()` | `int` | Value from config |
+| `engine.train_batch_size()` | `int` | Effective batch size |
+| `engine.local_rank` | `int` | Local rank of this process |
+| `engine.global_rank` | `int` | Global rank of this process |
+| `engine.world_size` | `int` | Total number of processes |
+
+---
+
+## Checkpointing example
+
+```python
+# Save every 100 steps
+if engine.global_steps % 100 == 0:
+    engine.save_checkpoint(
+        save_dir="./checkpoints",
+        client_state={"epoch": epoch, "best_loss": best_loss},
+    )
+
+# Resume training
+_, client_state = engine.load_checkpoint("./checkpoints")
+epoch = client_state["epoch"]
+best_loss = client_state["best_loss"]
+```

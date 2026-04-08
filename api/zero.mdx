@@ -1,0 +1,360 @@
+---
+title: "ZeRO API"
+description: "Context managers and utilities for ZeRO memory optimization, including model initialization and parameter gathering."
+---
+
+ZeRO (Zero Redundancy Optimizer) eliminates memory redundancies in data-parallel training by partitioning optimizer states, gradients, and model parameters across devices. DeepSpeed provides two primary Python APIs for working with ZeRO at the code level: `deepspeed.zero.Init` and `deepspeed.zero.GatheredParameters`.
+
+<Tabs>
+  <Tab title="ZeRO stages overview">
+    | Stage | What is partitioned | Memory savings |
+    |---|---|---|
+    | Stage 1 | Optimizer states | ~4× over baseline |
+    | Stage 2 | Optimizer states + gradients | ~8× over baseline |
+    | Stage 3 | Optimizer states + gradients + parameters | Linear with world size |
+
+    Stages 1 and 2 are transparent — no code changes are required beyond the config. Stage 3 partitions model parameters and requires using `deepspeed.zero.Init` when constructing very large models.
+  </Tab>
+  <Tab title="When to use zero.Init">
+    Use `deepspeed.zero.Init` when:
+    - The model's fp16 weights **cannot fit on a single GPU** even before training begins.
+    - You are using **ZeRO stage 3** and want parameters to be immediately partitioned during `__init__`, rather than allocating the full model in CPU RAM first.
+
+    You do **not** need `zero.Init` for ZeRO stages 1 and 2, since those stages only partition optimizer states and gradients — model parameters are replicated normally.
+  </Tab>
+</Tabs>
+
+---
+
+## deepspeed.zero.Init
+
+A Python context manager that intercepts `nn.Module` initialization to immediately partition parameters across the data-parallel group, enabling construction of models larger than a single device's memory.
+
+```python
+deepspeed.zero.Init(
+    module=None,
+    data_parallel_group=None,
+    mem_efficient_linear=True,
+    remote_device=None,
+    pin_memory=False,
+    config_dict_or_path=None,
+    config=None,
+    enabled=True,
+    dtype=None,
+    mpu=None,
+    zero_param_parallel_group=None,
+    zero_quantized_weights=False,
+    zero_quantized_nontrainable_weights=False,
+    param_swapper=None,
+    tensor_overrides=DEFAULT_TENSOR_OVERRIDES,
+)
+```
+
+### How it works
+
+Inside the context, DeepSpeed patches all `nn.Module.__init__` subclasses so that every parameter tensor is:
+
+1. **Allocated** on the specified device (GPU, CPU, or NVMe).
+2. **Converted** to the target floating-point dtype (default: `torch.float16`).
+3. **Immediately partitioned** (sharded) across the data-parallel process group.
+
+This means that instead of each process holding a full copy of the model, each process holds only `1/world_size` of each parameter. The per-process memory footprint is reduced linearly with world size regardless of the total number of GPUs.
+
+### Parameters
+
+<ParamField path="module" type="torch.nn.Module">
+  If provided, the already-allocated module will be partitioned in place, as if it had been constructed inside the context. Useful for partitioning a pre-existing model.
+</ParamField>
+
+<ParamField path="data_parallel_group" type="process group">
+  The group of processes to partition parameters across. Defaults to the full world group (`dist.get_world_group()`).
+</ParamField>
+
+<ParamField path="mem_efficient_linear" type="bool" default="True">
+  Replace `torch.nn.functional.linear` with a memory-efficient implementation that supports parameter partitioning. Set to `False` only if the replacement causes compatibility issues with your model.
+</ParamField>
+
+<ParamField path="remote_device" type="str">
+  The initial storage device for parameter partitions. Accepted values: `"cpu"`, `"nvme"`, or `None` (GPU). Defaults to the offload device from the DeepSpeed config if provided, otherwise GPU.
+
+  - `"cpu"` — Store partitions in CPU RAM. Useful for parameter offloading.
+  - `"nvme"` — Store partitions on NVMe (requires `config_dict_or_path` with NVMe swapper config).
+</ParamField>
+
+<ParamField path="pin_memory" type="bool" default="False">
+  Use pinned (page-locked) CPU memory for parameter partitions. Only applicable when `remote_device="cpu"`. May improve host-to-device transfer throughput. Defaults to the value in the DeepSpeed config if provided.
+</ParamField>
+
+<ParamField path="config_dict_or_path" type="Union[dict, str]">
+  A DeepSpeed configuration dictionary or path to a JSON file. Provides settings for NVMe parameter swapping, dtype, and other ZeRO behaviors. Takes precedence over individual arguments where both apply.
+</ParamField>
+
+<ParamField path="config" type="Union[dict, str]">
+  Deprecated alias for `config_dict_or_path`.
+</ParamField>
+
+<ParamField path="enabled" type="bool" default="True">
+  When `False`, this context is a no-op and model initialization proceeds normally. Useful for toggling ZeRO-3 init based on a flag without changing the surrounding code.
+</ParamField>
+
+<ParamField path="dtype" type="torch.dtype">
+  Override the data type for floating-point parameters. Supported: `torch.half`, `torch.bfloat16`, `torch.float`. When `config_dict_or_path` is provided, the dtype is inferred from the `fp16`/`bf16` config sections.
+</ParamField>
+
+<ParamField path="mpu" type="object">
+  A model parallelism unit implementing `get_{model,data}_parallel_{rank,group,world_size}()`.
+</ParamField>
+
+<ParamField path="zero_param_parallel_group" type="process group">
+  An optional secondary process group for hierarchical (hpZeRO) parameter partitioning. Used to further reduce memory within a node before partitioning across nodes.
+</ParamField>
+
+<ParamField path="zero_quantized_weights" type="bool" default="False">
+  Quantize trainable parameters during all-gather operations. Reduces communication volume at the cost of precision.
+</ParamField>
+
+<ParamField path="zero_quantized_nontrainable_weights" type="bool" default="False">
+  Store non-trainable (frozen) parameters in quantized format. Reduces memory for embedding tables and other frozen weights.
+</ParamField>
+
+<ParamField path="param_swapper" type="AsyncPartitionedParameterSwapper">
+  **Experimental.** Supply an existing NVMe parameter swapper instead of creating a new one. This argument will be removed in a future release.
+</ParamField>
+
+<ParamField path="tensor_overrides" type="List[DeepSpeedTensorOverride]">
+  Controls which tensor attributes are overridden when creating tensors inside the context. Defaults to overriding both `dtype` and `device`.
+</ParamField>
+
+### Usage examples
+
+<CodeGroup>
+
+```python Basic — partition during construction
+import deepspeed
+
+with deepspeed.zero.Init():
+    model = MyLargeModel()
+
+engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    config=ds_config,
+)
+```
+
+```python CPU init with pinned memory
+import deepspeed
+
+with deepspeed.zero.Init(
+    data_parallel_group=mpu.get_data_parallel_group(),
+    remote_device="cpu",
+    pin_memory=True,
+):
+    model = MyLargeModel()
+```
+
+```python Partition an existing model
+import deepspeed
+
+model = MyModel()
+
+# Partition model as if it was constructed inside the context
+model = deepspeed.zero.Init(module=model)
+```
+
+```python Using config file
+import deepspeed
+
+ds_config = "ds_config.json"  # contains zero_optimization.stage = 3
+
+with deepspeed.zero.Init(config_dict_or_path=ds_config):
+    model = MyLargeModel()
+
+engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    config=ds_config,
+)
+```
+
+</CodeGroup>
+
+<Note>
+  `deepspeed.zero.Init` initializes `deepspeed.comm` automatically if it has not already been done.
+</Note>
+
+<Warning>
+  Only applicable to training with **ZeRO stage 3**. Using this context with stage 1 or 2 configs is harmless but unnecessary.
+</Warning>
+
+---
+
+## deepspeed.zero.GatheredParameters
+
+A context manager that temporarily all-gathers (un-partitions) ZeRO-3 parameters so they can be read or modified as full tensors, then re-partitions them on exit.
+
+```python
+deepspeed.zero.GatheredParameters(
+    params,
+    modifier_rank=None,
+    fwd_module=None,
+    enabled=True,
+)
+```
+
+### When to use it
+
+Under ZeRO stage 3, each process holds only a shard of each parameter. Directly accessing `param.data` gives you only the local shard. Use `GatheredParameters` whenever you need:
+
+- The full parameter tensor (e.g., to print statistics, run custom initialization).
+- To modify parameters (e.g., loading weights from a state dict) and broadcast the change to all ranks.
+- To pass a parameter to a module that does not own it during the forward pass.
+
+### Parameters
+
+<ParamField path="params" type="Union[torch.nn.Parameter, Iterable[torch.nn.Parameter]]" required>
+  A single ZeRO-3 parameter, or an iterable (list, tuple, generator) of parameters to gather. All parameters are assumed to be ZeRO-partitioned. Non-ZeRO parameters are silently ignored.
+</ParamField>
+
+<ParamField path="modifier_rank" type="int">
+  If specified, this rank's copy of the parameter will be broadcast to all other ranks on context exit. **Required when modifying parameters** so that all processes end up with identical values. Set to `0` to broadcast from rank 0. If `None`, no broadcast is performed on exit — but a warning is raised if any parameter was modified.
+</ParamField>
+
+<ParamField path="fwd_module" type="torch.nn.Module">
+  If provided, the gathered parameters are registered as external parameters of this module via `deepspeed.zero.register_external_parameter`. This ensures the parameters are gathered and released correctly during the forward pass even though they are not owned by `fwd_module`.
+</ParamField>
+
+<ParamField path="enabled" type="bool" default="True">
+  When `False`, this context is a no-op. Useful for writing code that runs correctly both with and without ZeRO-3.
+</ParamField>
+
+### Usage examples
+
+<CodeGroup>
+
+```python Initialize weights on rank 0
+import deepspeed
+
+with deepspeed.zero.Init():
+    linear = torch.nn.Linear(1000, 1000)
+
+# Gather weight, zero it on rank 0, broadcast back
+with deepspeed.zero.GatheredParameters(linear.weight, modifier_rank=0):
+    if deepspeed.comm.get_rank() == 0:
+        linear.weight.zero_()
+```
+
+```python Load pre-trained weights
+import torch
+import deepspeed
+
+with deepspeed.zero.Init():
+    model = MyModel()
+
+state_dict = torch.load("model.pt", map_location="cpu")
+
+def load(module, prefix=""):
+    # Gather current layer params, load from state dict, re-partition
+    with deepspeed.zero.GatheredParameters(
+        list(module.parameters(recurse=False)),
+        modifier_rank=0,
+    ):
+        if deepspeed.comm.get_rank() == 0:
+            module._load_from_state_dict(state_dict, prefix)
+
+    for name, child in module._modules.items():
+        if child is not None:
+            load(child, prefix + name + ".")
+
+load(model, prefix="")
+```
+
+```python Pass parameter to another module in forward
+import deepspeed
+
+class MyModel(torch.nn.Module):
+    def forward(self, x):
+        # layer1.weight is needed by layer2 but not owned by it
+        with deepspeed.zero.GatheredParameters(
+            self.layer1.weight,
+            fwd_module=self,
+        ):
+            y = self.layer2(x, self.layer1.weight)
+        return y
+```
+
+</CodeGroup>
+
+<Warning>
+  If you modify parameters inside `GatheredParameters` without providing `modifier_rank`, the modification is only applied locally. Use `modifier_rank=0` (or another rank) to broadcast changes to all processes.
+</Warning>
+
+---
+
+## deepspeed.zero.register_external_parameter
+
+```python
+deepspeed.zero.register_external_parameter(module, parameter)
+```
+
+Instructs DeepSpeed to coordinate gathering and partitioning of `parameter` during the forward and backward passes of `module`, even though `parameter` is not a direct parameter of `module`.
+
+Use this when a parameter is accessed inside a module's `forward()` but belongs to a different module. Under ZeRO stage 3, DeepSpeed must know to gather the parameter before `forward()` and release it afterward.
+
+```python
+class MyModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer1 = SomeLayer()
+        self.layer2 = OtherLayer()
+        # layer1.weight is used in layer2.forward
+        deepspeed.zero.register_external_parameter(self, self.layer1.weight)
+
+    def forward(self, x):
+        x = self.layer1(x)
+        y = self.layer2(x, self.layer1.weight)
+        return y
+```
+
+<Note>
+  Only applicable to ZeRO stage 3 training.
+</Note>
+
+---
+
+## ZeRO-3 model initialization checklist
+
+<Steps>
+  <Step title="Add ZeRO stage 3 to your config">
+    ```json
+    {
+      "zero_optimization": {
+        "stage": 3,
+        "offload_optimizer": { "device": "cpu" },
+        "offload_param": { "device": "cpu" }
+      }
+    }
+    ```
+  </Step>
+  <Step title="Wrap model construction in zero.Init">
+    ```python
+    with deepspeed.zero.Init(config_dict_or_path=ds_config):
+        model = MyLargeModel()
+    ```
+  </Step>
+  <Step title="Call deepspeed.initialize as usual">
+    ```python
+    engine, optimizer, _, _ = deepspeed.initialize(
+        model=model, config=ds_config
+    )
+    ```
+  </Step>
+  <Step title="Use GatheredParameters for weight access or loading">
+    ```python
+    with deepspeed.zero.GatheredParameters(
+        model.parameters(), modifier_rank=0
+    ):
+        if dist.get_rank() == 0:
+            # read or modify parameters here
+            pass
+    ```
+  </Step>
+</Steps>

@@ -1,0 +1,281 @@
+---
+title: "Inference Overview"
+description: "DeepSpeed-Inference provides optimized serving for transformer-based models with model parallelism, high-performance kernels, and quantization support."
+keywords: ["inference", "transformer", "model parallelism", "kernel injection", "huggingface"]
+---
+
+DeepSpeed-Inference enables efficient serving of transformer-based PyTorch models. It supports model parallelism to fit large models that would not otherwise fit in GPU memory, inference-optimized kernels to reduce latency, and quantization to reduce model size and inference cost.
+
+<Note>
+DeepSpeed-Inference v2, called **DeepSpeed-FastGen**, is now available and provides the best performance and broadest model support. See the [DeepSpeed-FastGen blog](https://github.com/deepspeedai/DeepSpeed/tree/master/blogs/deepspeed-fastgen) for details. This page covers the v1 API, which remains widely used.
+</Note>
+
+## What DeepSpeed-Inference provides
+
+- **Model parallelism (tensor parallelism):** Partition transformer layers across multiple GPUs to fit and accelerate large models.
+- **High-performance kernels:** Fused CUDA kernels for attention, feed-forward, and normalization layers in BERT, GPT-2, GPT-Neo, GPT-J, and other architectures.
+- **Quantization:** INT8 inference via MoQ (Mixture-of-Quantization) and ZeroQuant post-training quantization.
+- **Checkpoint flexibility:** Load models trained with DeepSpeed, Megatron-LM, or HuggingFace without modifying checkpoints. Supports converting between different model-parallel degrees at load time.
+- **MoE inference:** Expert parallelism and expert slicing for Mixture-of-Experts models.
+
+## Supported model types
+
+DeepSpeed-Inference supports compatible transformer models trained with DeepSpeed, Megatron-LM, and HuggingFace. Kernel injection (the highest performance path) is available for:
+
+- BERT, RoBERTa, ALBERT
+- GPT-2, GPT-Neo, GPT-J
+- OPT, BLOOM, LLaMA, Falcon, Mistral, and more
+
+For a complete list of models with kernel injection support, see [`deepspeed/module_inject/replace_policy.py`](https://github.com/deepspeedai/DeepSpeed/blob/master/deepspeed/module_inject/replace_policy.py). Models without kernel injection support can still use tensor parallelism via automatic tensor parallelism (AutoTP) or a user-supplied injection policy.
+
+## The `init_inference()` API
+
+The primary entry point for DeepSpeed-Inference is `deepspeed.init_inference()`. It wraps a PyTorch model in an `InferenceEngine` and returns the engine.
+
+```python
+import deepspeed
+
+ds_engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": world_size},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+model = ds_engine.module
+```
+
+### Key parameters
+
+<ParamField path="model" type="torch.nn.Module" required>
+  The PyTorch model to wrap. Can be pre-loaded from a checkpoint or initialized with empty weights (use `set_empty_params=True` in that case).
+</ParamField>
+
+<ParamField path="tensor_parallel" type="dict">
+  Configuration for tensor parallelism. Pass `{"tp_size": N}` to split the model across `N` GPUs. Corresponds to `DeepSpeedTPConfig`. Default: `{"tp_size": 1}`.
+</ParamField>
+
+<ParamField path="dtype" type="torch.dtype">
+  Target data type for the model. Accepted values: `torch.float16`, `torch.bfloat16`, `torch.float32`, `torch.int8`. Default: `torch.float16`.
+</ParamField>
+
+<ParamField path="replace_with_kernel_inject" type="bool">
+  Set to `True` to inject DeepSpeed's optimized inference kernels for supported models (BERT, GPT-2, GPT-Neo, GPT-J, etc.). Default: `False`.
+</ParamField>
+
+<ParamField path="injection_policy" type="dict">
+  For models without built-in kernel injection, map each transformer block class to a tuple of the attention output projection and feed-forward output projection layer names. Example: `{T5Block: ('SelfAttention.o', 'DenseReluDense.wo')}`.
+</ParamField>
+
+<ParamField path="checkpoint" type="str or dict">
+  Path to a checkpoint file or JSON config describing checkpoints to load. For Megatron-LM multi-GPU checkpoints, provide a JSON config listing each shard.
+</ParamField>
+
+<ParamField path="max_out_tokens" type="int">
+  Maximum number of tokens the engine will handle (input + output combined). Increase this for long-context generation. Default: `1024`.
+</ParamField>
+
+<ParamField path="enable_cuda_graph" type="bool">
+  Capture and replay inference ops using CUDA Graphs for reduced kernel launch overhead. Requires PyTorch >= 1.10. Default: `False`.
+</ParamField>
+
+<ParamField path="quant" type="dict">
+  Quantization settings for INT8 inference. Corresponds to `QuantizationConfig`. Only active when `dtype=torch.int8`. Example: `{"enabled": True, "weight": {"num_bits": 8, "q_groups": 8}}`.
+</ParamField>
+
+<ParamField path="mp_size" type="int" deprecated>
+  Deprecated. Use `tensor_parallel={"tp_size": N}` instead.
+</ParamField>
+
+## `DeepSpeedInferenceConfig`
+
+All parameters to `init_inference()` are collected into a `DeepSpeedInferenceConfig` object (defined in `deepspeed/inference/config.py`). You can pass the config directly:
+
+```python
+from deepspeed.inference import DeepSpeedInferenceConfig
+import deepspeed
+
+config = DeepSpeedInferenceConfig(
+    dtype=torch.float16,
+    tensor_parallel={"tp_size": 4},
+    replace_with_kernel_inject=True,
+    max_out_tokens=2048,
+)
+ds_engine = deepspeed.init_inference(model, config=config)
+```
+
+### Sub-configurations
+
+| Config class | Field in `DeepSpeedInferenceConfig` | Purpose |
+|---|---|---|
+| `DeepSpeedTPConfig` | `tensor_parallel` | Tensor parallelism degree, process group, MPU |
+| `DeepSpeedMoEConfig` | `moe` | Expert parallelism size, number of experts, MoE type |
+| `QuantizationConfig` | `quant` | Weight and activation quantization for INT8 |
+| `InferenceCheckpointConfig` | `checkpoint_config` | Checkpoint directory and save path |
+
+## Basic usage: HuggingFace model
+
+The example below loads GPT-Neo-2.7B via the HuggingFace `pipeline` and enables DeepSpeed kernel injection for single-GPU inference.
+
+```python
+# gpt-neo-inference.py
+import os
+import torch
+import deepspeed
+from transformers import pipeline
+
+local_rank = int(os.getenv('LOCAL_RANK', '0'))
+world_size = int(os.getenv('WORLD_SIZE', '1'))
+
+generator = pipeline(
+    'text-generation',
+    model='EleutherAI/gpt-neo-2.7B',
+    device=local_rank,
+)
+
+generator.model = deepspeed.init_inference(
+    generator.model,
+    tensor_parallel={"tp_size": world_size},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+
+result = generator("DeepSpeed is", do_sample=True, min_length=50)
+if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+    print(result)
+```
+
+Run with the DeepSpeed launcher:
+
+```bash
+deepspeed --num_gpus 1 gpt-neo-inference.py
+```
+
+## Multi-GPU inference with tensor parallelism
+
+Tensor parallelism splits attention heads and feed-forward weight matrices across GPUs. The same script above runs multi-GPU by changing `--num_gpus`:
+
+```bash
+deepspeed --num_gpus 4 gpt-neo-inference.py
+```
+
+DeepSpeed reads `WORLD_SIZE` from the environment and passes `tp_size=world_size` to the engine, which partitions the model automatically. No code changes are needed.
+
+<Steps>
+  <Step title="Set world size">
+    The DeepSpeed launcher sets `LOCAL_RANK` and `WORLD_SIZE` environment variables automatically. Read them in your script with `os.getenv`.
+  </Step>
+  <Step title="Pass tp_size">
+    Set `tensor_parallel={"tp_size": world_size}` in `init_inference()`. For models with kernel injection support, also set `replace_with_kernel_inject=True`.
+  </Step>
+  <Step title="Wrap the model">
+    Replace `model` (or `pipeline.model`) with `ds_engine.module` after calling `init_inference()`.
+  </Step>
+  <Step title="Launch">
+    Use `deepspeed --num_gpus N script.py` to launch with `N` GPUs. DeepSpeed manages inter-GPU communication automatically.
+  </Step>
+</Steps>
+
+## Loading checkpoints
+
+<Tabs>
+  <Tab title="HuggingFace (pre-loaded)">
+    Pre-load the checkpoint before calling `init_inference()`:
+
+    ```python
+    from transformers import AutoModelForCausalLM
+    import deepspeed, torch
+
+    model = AutoModelForCausalLM.from_pretrained("facebook/opt-6.7b")
+    ds_engine = deepspeed.init_inference(
+        model,
+        tensor_parallel={"tp_size": 2},
+        dtype=torch.float16,
+        replace_with_kernel_inject=True,
+    )
+    ```
+  </Tab>
+  <Tab title="DeepSpeed checkpoint">
+    Pass a JSON config pointing to the checkpoint directory:
+
+    ```json
+    {
+        "type": "ds_model",
+        "version": 0.0,
+        "checkpoints": "path/to/checkpoints"
+    }
+    ```
+
+    ```python
+    ds_engine = deepspeed.init_inference(
+        model,
+        checkpoint="checkpoint.json",
+        tensor_parallel={"tp_size": 2},
+        dtype=torch.float16,
+    )
+    ```
+  </Tab>
+  <Tab title="Megatron-LM checkpoint">
+    List all model-parallel shards in the JSON config:
+
+    ```json
+    {
+        "type": "Megatron",
+        "version": 0.0,
+        "checkpoints": [
+            "mp_rank_00/model_optim_rng.pt",
+            "mp_rank_01/model_optim_rng.pt"
+        ]
+    }
+    ```
+
+    DeepSpeed will automatically merge or split shards if the inference `tp_size` differs from the training model-parallel degree.
+  </Tab>
+</Tabs>
+
+## Performance characteristics
+
+### Latency
+
+Tensor parallelism reduces per-token latency by distributing the compute across GPUs. For a T5-11B model on 4×V100 (32 GB), AutoTP achieves 14.04 TFLOPS per GPU versus 9.29 TFLOPS on a single GPU.
+
+### Throughput and memory
+
+Splitting the model allows larger batch sizes per GPU, which increases aggregate throughput:
+
+| Configuration | Memory per GPU | Max batch size | Max throughput per GPU |
+|---|---|---|---|
+| 1 GPU (no TP) | 21.06 GB | 64 | 9.29 TFLOPS |
+| 2 GPU TP | 10.56 GB | 320 | 13.04 TFLOPS |
+| 4 GPU TP | 5.31 GB | 768 | 14.04 TFLOPS |
+
+*T5-11B, V100 SXM2 32 GB*
+
+### KV cache and batching
+
+DeepSpeed-Inference v2 (`InferenceEngineV2`) introduces a ragged batch scheduler with a persistent KV-cache state manager. The `free_blocks` property on the v2 engine reports available KV cache blocks, enabling the serving layer to make batching decisions without OOM risk.
+
+```python
+from deepspeed.inference.v2 import RaggedInferenceEngineConfig, InferenceEngineV2
+
+engine_config = RaggedInferenceEngineConfig(
+    tensor_parallel={"tp_size": 4},
+)
+# engine.free_blocks returns a tensor of shape [n_kv_cache_groups]
+```
+
+### CUDA Graphs
+
+For latency-critical workloads, enable CUDA Graphs to eliminate repeated kernel launch overhead after the first forward pass:
+
+```python
+ds_engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+    enable_cuda_graph=True,
+)
+```
+
+<Warning>
+CUDA Graphs require static input shapes. They are incompatible with dynamic padding or variable-length inputs. Requires PyTorch >= 1.10.
+</Warning>

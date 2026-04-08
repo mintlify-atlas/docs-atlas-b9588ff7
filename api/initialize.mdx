@@ -1,0 +1,262 @@
+---
+title: "deepspeed.initialize"
+description: "Initialize the DeepSpeed training engine and wrap your model, optimizer, and data loader."
+---
+
+`deepspeed.initialize` is the primary entry point for enabling DeepSpeed training. It wraps your `nn.Module`, optimizer, and data loader with a `DeepSpeedEngine` that handles distributed training, mixed precision, ZeRO optimization, and more.
+
+## Function signature
+
+```python
+deepspeed.initialize(
+    args=None,
+    model: torch.nn.Module = None,
+    optimizer=None,
+    model_parameters=None,
+    training_data=None,
+    lr_scheduler=None,
+    distributed_port: int = 29500,
+    mpu=None,
+    dist_init_required=None,
+    collate_fn=None,
+    config=None,
+    mesh_param=None,
+    config_params=None,
+)
+```
+
+## Parameters
+
+<ParamField path="model" type="torch.nn.Module" required>
+  The model to wrap. Must be an `nn.Module` instance before any wrappers are applied. DeepSpeed will wrap this model in a `DeepSpeedEngine` (or a `PipelineEngine` when using pipeline parallelism).
+</ParamField>
+
+<ParamField path="config" type="Union[str, dict]" required>
+  Path to a DeepSpeed JSON configuration file, or a configuration dictionary. Can also be provided via `args.deepspeed_config`. At least one of `config`, `config_params`, or `args.deepspeed_config` must be set.
+</ParamField>
+
+<ParamField path="args" type="object">
+  An argument object with `local_rank` and `deepspeed_config` fields. This is optional when `config` is passed directly.
+</ParamField>
+
+<ParamField path="optimizer" type="Union[torch.optim.Optimizer, Callable]">
+  A user-defined optimizer instance, or a callable that accepts model parameters and returns an optimizer. When provided, this overrides any optimizer definition in the DeepSpeed JSON config.
+</ParamField>
+
+<ParamField path="model_parameters" type="Iterable[torch.Tensor] or List[dict]">
+  An iterable of tensors or parameter group dicts specifying which tensors to optimize. Defaults to `model.parameters()` when not provided.
+</ParamField>
+
+<ParamField path="training_data" type="torch.utils.data.Dataset">
+  An optional dataset. When provided, DeepSpeed creates a `DeepSpeedDataLoader` that respects the batch size, gradient accumulation steps, and data parallelism settings in the config.
+</ParamField>
+
+<ParamField path="lr_scheduler" type="Union[_LRScheduler, Callable]">
+  An optional learning rate scheduler instance, or a callable that accepts an optimizer and returns a scheduler. The scheduler object must implement `get_lr()`, `step()`, `state_dict()`, and `load_state_dict()`.
+</ParamField>
+
+<ParamField path="distributed_port" type="int" default="29500">
+  The master node (rank 0) free port used for distributed communication. Corresponds to `TORCH_DISTRIBUTED_DEFAULT_PORT`.
+</ParamField>
+
+<ParamField path="mpu" type="object">
+  A model parallelism unit object implementing `get_{model,data}_parallel_{rank,group,world_size}()`. Required when using tensor or pipeline model parallelism.
+</ParamField>
+
+<ParamField path="dist_init_required" type="Optional[bool]" default="None">
+  Control distributed initialization. `None` auto-initializes `torch.distributed` if it has not been initialized. Pass `True` or `False` to force or skip initialization.
+</ParamField>
+
+<ParamField path="collate_fn" type="Callable">
+  Merges a list of samples into a mini-batch of tensors. Used when loading from a map-style dataset.
+</ParamField>
+
+<ParamField path="mesh_param" type="tuple">
+  Optional device mesh parameters for sequence and data parallelism. DeepSpeed will call `dist.initialize_mesh_device` with this value.
+</ParamField>
+
+<ParamField path="config_params" type="Union[str, dict]">
+  Deprecated alias for `config`. Kept for backwards compatibility.
+</ParamField>
+
+## Return value
+
+Returns a 4-tuple:
+
+```python
+engine, optimizer, training_dataloader, lr_scheduler = deepspeed.initialize(...)
+```
+
+<ResponseField name="engine" type="DeepSpeedEngine">
+  The DeepSpeed runtime engine wrapping the client model. Use this object in place of the original model during training (call `engine(inputs)`, `engine.backward(loss)`, `engine.step()`).
+</ResponseField>
+
+<ResponseField name="optimizer" type="Optimizer or None">
+  The wrapped optimizer. Returns `None` if no optimizer is configured in the call or in the JSON config.
+</ResponseField>
+
+<ResponseField name="training_dataloader" type="DeepSpeedDataLoader or None">
+  A DeepSpeed-managed data loader if `training_data` was supplied. Otherwise `None`.
+</ResponseField>
+
+<ResponseField name="lr_scheduler" type="_LRScheduler or None">
+  The wrapped learning rate scheduler if one was provided or configured. Otherwise `None`.
+</ResponseField>
+
+## Usage examples
+
+<CodeGroup>
+
+```python Basic usage
+import torch
+import deepspeed
+
+model = MyModel()
+
+engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    config="ds_config.json",
+)
+
+for batch in dataloader:
+    loss = engine(batch)
+    engine.backward(loss)
+    engine.step()
+```
+
+```python With ZeRO-3
+import torch
+import deepspeed
+
+ds_config = {
+    "train_batch_size": 16,
+    "fp16": {"enabled": True},
+    "zero_optimization": {
+        "stage": 3,
+        "offload_optimizer": {"device": "cpu"},
+        "offload_param": {"device": "cpu"},
+    },
+}
+
+# For ZeRO-3 with very large models, wrap model init in zero.Init
+with deepspeed.zero.Init(config_dict_or_path=ds_config):
+    model = MyLargeModel()
+
+engine, optimizer, _, lr_scheduler = deepspeed.initialize(
+    model=model,
+    config=ds_config,
+)
+```
+
+```python With pipeline parallelism
+import deepspeed
+from deepspeed.pipe import PipelineModule
+
+net = PipelineModule(layers=layers, num_stages=2)
+
+engine, optimizer, _, _ = deepspeed.initialize(
+    model=net,
+    config={
+        "train_batch_size": 32,
+        "train_micro_batch_size_per_gpu": 4,
+        "steps_per_print": 10,
+        "optimizer": {"type": "Adam", "params": {"lr": 1e-4}},
+    },
+)
+```
+
+```python With user-supplied optimizer and scheduler
+import torch
+import deepspeed
+
+model = MyModel()
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=100)
+
+engine, optimizer, _, lr_scheduler = deepspeed.initialize(
+    model=model,
+    optimizer=optimizer,
+    lr_scheduler=scheduler,
+    config="ds_config.json",
+)
+```
+
+</CodeGroup>
+
+---
+
+## deepspeed.init_inference
+
+Initialize a DeepSpeed `InferenceEngine` for optimized inference.
+
+```python
+deepspeed.init_inference(
+    model,
+    config=None,
+    **kwargs,
+)
+```
+
+### Parameters
+
+<ParamField path="model" type="torch.nn.Module" required>
+  The original model without any wrappers. DeepSpeed will wrap it in an `InferenceEngine`.
+</ParamField>
+
+<ParamField path="config" type="Union[str, dict]">
+  A path to a JSON configuration file, or a configuration dictionary. Fields map to `DeepSpeedInferenceConfig`. When both `config` and `kwargs` provide the same key with different values, an error is raised.
+</ParamField>
+
+<ParamField path="**kwargs" type="any">
+  Any field accepted by `DeepSpeedInferenceConfig` can be passed as keyword arguments. These are merged into `config`, with kwargs taking precedence when values match (conflicting values raise an error). See the [InferenceEngine reference](/api/inference-engine) for all available fields.
+</ParamField>
+
+### Return value
+
+<ResponseField name="engine" type="InferenceEngine">
+  A `deepspeed.InferenceEngine` wrapping the supplied model.
+</ResponseField>
+
+### Usage examples
+
+<CodeGroup>
+
+```python Default config
+import deepspeed
+
+engine = deepspeed.init_inference(model)
+output = engine("DeepSpeed is")
+```
+
+```python Tensor parallelism + half precision
+import torch
+import deepspeed
+
+world_size = torch.distributed.get_world_size()
+
+engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": world_size},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+```
+
+```python From config dict
+import torch
+import deepspeed
+
+config = {
+    "dtype": torch.float16,
+    "tensor_parallel": {"tp_size": 4},
+    "replace_with_kernel_inject": True,
+}
+
+engine = deepspeed.init_inference(model, config=config)
+```
+
+</CodeGroup>
+
+<Note>
+  When both `config` and `kwargs` specify the same key, DeepSpeed will raise a `ValueError` if the values differ. Identical values are allowed for convenience.
+</Note>

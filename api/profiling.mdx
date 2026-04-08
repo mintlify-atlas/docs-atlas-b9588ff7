@@ -1,0 +1,544 @@
+---
+title: "Profiling"
+description: "Measure model efficiency with the DeepSpeed Flops Profiler, PyTorch Profiler integration, and the DeepSpeed Monitor"
+---
+
+## Overview
+
+DeepSpeed ships three complementary profiling tools:
+
+| Tool | Purpose |
+|------|---------|
+| **Flops Profiler** | Per-module FLOPs, MACs, parameters, and latency |
+| **PyTorch Profiler** | Kernel-level CPU/GPU timeline traces |
+| **DeepSpeed Monitor** | Live training metrics via TensorBoard, WandB, Comet, or CSV |
+
+---
+
+## DeepSpeed Flops Profiler
+
+The Flops Profiler measures the forward-pass latency, floating-point operations (FLOPs), multiply-accumulate operations (MACs), and parameter count for every module in a PyTorch model. It works with any module that uses `torch.nn.functional` or standard `nn.Module` operations — including custom layers like those in Megatron-LM.
+
+Key characteristics:
+- FLOPs are measured **per GPU**; multiply by `model_parallel_size` for total model FLOPs.
+- Backward-pass FLOPs are estimated as **2× the forward-pass FLOPs**.
+- Can be used with the DeepSpeed training engine (zero config changes required) or as a standalone package.
+
+### `FlopsProfiler`
+
+```python
+from deepspeed.profiling.flops_profiler import FlopsProfiler
+
+prof = FlopsProfiler(model, ds_engine=None, recompute_fwd_factor=0.0)
+```
+
+<ParamField path="model" type="torch.nn.Module">
+  The PyTorch model to profile.
+</ParamField>
+
+<ParamField path="ds_engine" type="DeepSpeedEngine | None">
+  Optional DeepSpeed engine. When provided, profiling integrates with the DeepSpeed training loop.
+</ParamField>
+
+<ParamField path="recompute_fwd_factor" type="float" default="0.0">
+  Factor applied to forward FLOPs to account for activation recomputation during the backward pass.
+</ParamField>
+
+---
+
+#### `start_profile`
+
+```python
+prof.start_profile(ignore_list=None)
+```
+
+Registers forward hooks on all modules and monkey-patches `torch.nn.functional` operations to count FLOPs. Call this just before the forward pass you want to profile.
+
+<ParamField path="ignore_list" type="list[type] | None">
+  Module types to exclude from profiling (e.g. `[torch.nn.Dropout]`).
+</ParamField>
+
+---
+
+#### `stop_profile`
+
+```python
+prof.stop_profile()
+```
+
+Removes all monkey-patches and hooks. FLOPs and latency data accumulated so far remain accessible.
+
+---
+
+#### `end_profile`
+
+```python
+prof.end_profile()
+```
+
+Calls `stop_profile` and then removes all profiling attributes added to modules. Must be called **after** any `get_total_*` or `print_model_profile` calls.
+
+---
+
+#### `get_total_flops`
+
+```python
+prof.get_total_flops(as_string=False) -> int | str
+```
+
+<ParamField path="as_string" type="bool" default="False">
+  When `True`, returns a human-readable string such as `"6.28 TFLOPs"`.
+</ParamField>
+
+<ResponseField name="returns" type="int | str">
+  Total forward-pass FLOPs for the profiled model.
+</ResponseField>
+
+---
+
+#### `get_total_macs`
+
+```python
+prof.get_total_macs(as_string=False) -> int | str
+```
+
+<ResponseField name="returns" type="int | str">
+  Total multiply-accumulate operations (MACs) for the forward pass.
+</ResponseField>
+
+---
+
+#### `get_total_params`
+
+```python
+prof.get_total_params(as_string=False) -> int | str
+```
+
+<ResponseField name="returns" type="int | str">
+  Total number of parameters stored on the current rank (includes both regular and MoE expert parameters).
+</ResponseField>
+
+---
+
+#### `get_total_duration`
+
+```python
+prof.get_total_duration(as_string=False) -> float | str
+```
+
+<ResponseField name="returns" type="float | str">
+  Total forward-pass latency in seconds, or a formatted string when `as_string=True`.
+</ResponseField>
+
+---
+
+#### `print_model_profile`
+
+```python
+prof.print_model_profile(
+    profile_step=1,
+    module_depth=-1,
+    top_modules=1,
+    detailed=True,
+    output_file=None,
+)
+```
+
+Prints the aggregated and detailed per-module profile.
+
+<ParamField path="profile_step" type="int" default="1">
+  The global training step at which the profile was taken. Used only for display purposes.
+</ParamField>
+
+<ParamField path="module_depth" type="int" default="-1">
+  Depth of the model hierarchy to display in the aggregated profile. `-1` shows all depths.
+</ParamField>
+
+<ParamField path="top_modules" type="int" default="1">
+  Number of top modules to show at each depth level of the aggregated profile.
+</ParamField>
+
+<ParamField path="detailed" type="bool" default="True">
+  Whether to print the full per-module breakdown in addition to the summary.
+</ParamField>
+
+<ParamField path="output_file" type="str | None">
+  Path to write the profile output to. Prints to stdout when `None`.
+</ParamField>
+
+---
+
+#### `reset_profile`
+
+```python
+prof.reset_profile()
+```
+
+Resets accumulated FLOPs, MACs, parameters, and timing data without removing hooks. Useful for re-profiling the same model at a different step.
+
+---
+
+### `get_model_profile`
+
+Convenience function for profiling a model in **inference** (no training loop required).
+
+```python
+from deepspeed.profiling.flops_profiler import get_model_profile
+
+flops, macs, params = get_model_profile(
+    model,
+    input_shape=None,
+    args=None,
+    kwargs=None,
+    print_profile=True,
+    detailed=True,
+    module_depth=-1,
+    top_modules=1,
+    warm_up=1,
+    as_string=False,
+    output_file=None,
+    ignore_modules=None,
+)
+```
+
+<ParamField path="model" type="torch.nn.Module">
+  The model to profile.
+</ParamField>
+
+<ParamField path="input_shape" type="tuple | None">
+  If specified, a random tensor of this shape is used as the sole positional argument. Mutually exclusive with `args`/`kwargs`.
+</ParamField>
+
+<ParamField path="args" type="list | None">
+  Positional arguments to pass to the model.
+</ParamField>
+
+<ParamField path="kwargs" type="dict | None">
+  Keyword arguments to pass to the model.
+</ParamField>
+
+<ParamField path="warm_up" type="int" default="1">
+  Number of warm-up forward passes before timing begins.
+</ParamField>
+
+<ParamField path="as_string" type="bool" default="False">
+  Return human-readable strings instead of raw integers.
+</ParamField>
+
+<ParamField path="ignore_modules" type="list[type] | None">
+  Module types to exclude from counting.
+</ParamField>
+
+<ResponseField name="flops" type="int | str">
+  Total forward-pass FLOPs.
+</ResponseField>
+
+<ResponseField name="macs" type="int | str">
+  Total forward-pass MACs.
+</ResponseField>
+
+<ResponseField name="params" type="int | str">
+  Total parameter count.
+</ResponseField>
+
+---
+
+### Usage Examples
+
+<Tabs>
+  <Tab title="Training loop">
+    ```python
+    from deepspeed.profiling.flops_profiler import FlopsProfiler
+
+    model = MyTransformerModel()
+    prof = FlopsProfiler(model)
+
+    profile_step = 5
+
+    for step, batch in enumerate(data_loader):
+        if step == profile_step:
+            prof.start_profile()
+
+        loss = model(batch)
+
+        if step == profile_step:
+            prof.stop_profile()
+            flops = prof.get_total_flops(as_string=True)
+            macs  = prof.get_total_macs(as_string=True)
+            params = prof.get_total_params(as_string=True)
+            print(f"Step {step}: {flops} FLOPs | {macs} MACs | {params} params")
+            prof.print_model_profile(profile_step=profile_step)
+            prof.end_profile()
+
+        loss.backward()
+        optimizer.step()
+    ```
+  </Tab>
+  <Tab title="Inference (AlexNet)">
+    ```python
+    import torchvision.models as models
+    from deepspeed.profiling.flops_profiler import get_model_profile
+    from deepspeed.accelerator import get_accelerator
+
+    with get_accelerator().device(0):
+        model = models.alexnet()
+        flops, macs, params = get_model_profile(
+            model=model,
+            input_shape=(256, 3, 224, 224),
+            print_profile=True,
+            detailed=True,
+            warm_up=10,
+            as_string=True,
+        )
+        print(f"FLOPs: {flops}, MACs: {macs}, Params: {params}")
+    ```
+  </Tab>
+  <Tab title="Inference (BERT)">
+    ```python
+    from functools import partial
+    import torch
+    from transformers import BertForSequenceClassification, BertTokenizer
+    from deepspeed.profiling.flops_profiler import get_model_profile
+    from deepspeed.accelerator import get_accelerator
+
+
+    def bert_input_constructor(batch_size, seq_len, tokenizer):
+        fake_seq = tokenizer.pad_token * (seq_len - 2)
+        inputs = tokenizer(
+            [fake_seq] * batch_size,
+            padding=True,
+            truncation=True,
+            return_tensors="pt",
+        )
+        inputs["labels"] = torch.tensor([1] * batch_size)
+        return dict(inputs)
+
+
+    with get_accelerator().device(0):
+        tokenizer = BertTokenizer.from_pretrained("bert-base-uncased")
+        model = BertForSequenceClassification.from_pretrained("bert-base-uncased")
+
+        flops, macs, params = get_model_profile(
+            model,
+            kwargs=bert_input_constructor(4, 128, tokenizer),
+            print_profile=True,
+            detailed=True,
+        )
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+### Config-based profiling (DeepSpeed runtime)
+
+When training with DeepSpeed, enable the profiler via `ds_config.json` — no API calls needed:
+
+```json
+{
+  "flops_profiler": {
+    "enabled": true,
+    "profile_step": 1,
+    "module_depth": -1,
+    "top_modules": 1,
+    "detailed": true,
+    "output_file": null
+  }
+}
+```
+
+| Option | Description |
+|--------|-------------|
+| `enabled` | Activate the profiler |
+| `profile_step` | Training step at which to capture the profile |
+| `module_depth` | Depth of module hierarchy to display (`-1` = all) |
+| `top_modules` | Number of top modules to show at each depth level |
+| `detailed` | Print the full per-module breakdown |
+| `output_file` | Path to write output; `null` = stdout |
+
+### Reading the output
+
+```
+----- DeepSpeed Flops Profiler -----
+Profile Summary at step 10:
+
+world size:                     1
+data parallel size:             1
+model parallel size:            1
+batch size per GPU:             80
+params per gpu:                 336.23 M
+fwd MACs per GPU:               3139.93 G
+fwd flops per GPU:              6279.86 G
+fwd latency:                    76.67 ms
+fwd FLOPS per GPU:              81.9 TFLOPS
+```
+
+<Accordion title="Interpreting the aggregated profile">
+The aggregated profile shows the top-`k` modules at each model depth. At each depth level you see:
+- `params` — number of parameters
+- `MACs` — multiply-accumulate operations
+- `fwd latency` — measured forward-pass wall time
+
+Use this to pinpoint which layer is a bottleneck without reading the full module tree.
+</Accordion>
+
+<Accordion title="Multi-GPU / model parallelism">
+The profiler outputs **per-GPU** statistics. For tensor-parallel models:
+
+```
+total_flops     = fwd_flops_per_GPU × model_parallel_size
+total_params    = params_per_GPU    × model_parallel_size
+```
+
+Data-parallel size does **not** affect the per-GPU numbers.
+</Accordion>
+
+---
+
+## PyTorch Profiler Integration
+
+DeepSpeed models are regular `torch.nn.Module` objects and work transparently with the standard PyTorch profiler.
+
+### Profile a training loop
+
+```python
+from torch.profiler import profile, record_function, ProfilerActivity
+
+with torch.profiler.profile(
+    schedule=torch.profiler.schedule(
+        wait=5,     # profiler inactive
+        warmup=2,   # trace captured but discarded
+        active=6,   # trace captured and recorded
+        repeat=2,   # maximum number of cycles
+    ),
+    on_trace_ready=torch.profiler.tensorboard_trace_handler("./log"),
+    with_stack=True,
+) as profiler:
+    for step, batch in enumerate(data_loader):
+        loss = model_engine(batch)
+        model_engine.backward(loss)
+        model_engine.step()
+        profiler.step()
+```
+
+### Label code regions
+
+```python
+with profile(record_shapes=True) as prof:
+    with record_function("model_forward"):
+        model_engine(inputs)
+```
+
+### Profile CPU and GPU activities
+
+```python
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+    record_shapes=True,
+) as prof:
+    with record_function("model_forward"):
+        model_engine(inputs)
+
+print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
+```
+
+### Profile memory usage
+
+```python
+with profile(
+    activities=[ProfilerActivity.CUDA],
+    profile_memory=True,
+    record_shapes=True,
+) as prof:
+    model_engine(inputs)
+
+print(prof.key_averages().table(sort_by="self_cuda_memory_usage", row_limit=10))
+```
+
+<Tip>
+Export traces to a `.json` file and view them at [https://ui.perfetto.dev](https://ui.perfetto.dev), or use the TensorBoard PyTorch Profiler plugin inside VS Code.
+</Tip>
+
+---
+
+## DeepSpeed Monitor
+
+The Monitor logs training metrics to one or more backends simultaneously: TensorBoard, WandB, Comet, and plain CSV. It runs automatically when configured — no explicit API calls are needed for built-in metrics.
+
+### Configuration
+
+```json
+{
+  "tensorboard": {
+    "enabled": true,
+    "output_path": "output/ds_logs/",
+    "job_name": "train_bert"
+  },
+  "wandb": {
+    "enabled": true,
+    "team": "my_team",
+    "group": "my_group",
+    "project": "my_project"
+  },
+  "comet": {
+    "enabled": true,
+    "project": "my_project",
+    "experiment_name": "my_experiment"
+  },
+  "csv_monitor": {
+    "enabled": true,
+    "output_path": "output/ds_logs/",
+    "job_name": "train_bert"
+  }
+}
+```
+
+DeepSpeed automatically logs loss, learning rate, and any metrics tracked by `wall_clock_breakdown` to all enabled backends.
+
+### Custom metrics with `MonitorMaster`
+
+`MonitorMaster` initializes every backend that is enabled in the config, so you only need one object:
+
+```python
+from deepspeed.monitor.monitor import MonitorMaster
+from deepspeed.runtime.config import DeepSpeedConfig
+
+ds_config = DeepSpeedConfig("ds_config.json")
+monitor = MonitorMaster(ds_config.monitor_config)
+
+for epoch in range(num_epochs):
+    for step, batch in enumerate(data_loader):
+        pre = time.time()
+        loss = model_engine(batch)
+        model_engine.backward(loss)
+        model_engine.step()
+        post = time.time()
+
+        # Each event is a 3-tuple: (label, value, global_samples)
+        events = [
+            ("step_time_sec", post - pre, model_engine.global_samples),
+            ("train_loss",    loss.item(), model_engine.global_samples),
+        ]
+        monitor.write_events(events)
+```
+
+<ParamField path="events" type="list[tuple[str, float, int]]">
+  A list of `(label, value, global_samples)` tuples. `global_samples` is `model_engine.global_samples` and must be consistent across all entries in a single `write_events` call.
+</ParamField>
+
+### Per-backend monitors
+
+Use individual monitor classes when you need only one backend:
+
+```python
+from deepspeed.monitor.tensorboard import TensorBoardMonitor
+from deepspeed.monitor.wandb import WandbMonitor
+from deepspeed.monitor.csv_monitor import csvMonitor
+
+tb_monitor = TensorBoardMonitor(ds_config.monitor_config)
+tb_monitor.write_events([("my_metric", 0.95, model_engine.global_samples)])
+```
+
+<Warning>
+Some backends do not support mixed `global_samples` values in a single `write_events` call. Always use `model_engine.global_samples` consistently within one call.
+</Warning>

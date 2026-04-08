@@ -1,80 +1,239 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Add DeepSpeed to a PyTorch training script and run your first distributed training job with ZeRO Stage 2."
 ---
 
-## Get started in three steps
+This guide walks you through integrating DeepSpeed into a PyTorch training script from scratch. By the end, you'll have a working training loop using ZeRO Stage 2 — a good default that reduces optimizer state memory by 4x compared to standard data parallelism.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+  This guide assumes you have DeepSpeed installed. If not, see the [installation guide](/installation).
+</Note>
 
-### Step 1: Set up your local environment
+## What you'll build
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+You'll take a standard PyTorch training script and make three small changes:
 
-### Step 2: Deploy your changes
+1. Replace `torch.distributed.init_process_group` with `deepspeed.initialize`
+2. Use the DeepSpeed engine for forward/backward/step instead of calling them manually
+3. Add a `ds_config.json` file to configure ZeRO and mixed precision
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+Then you'll launch training with the `deepspeed` command.
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+## Step-by-step
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+<Steps>
+  <Step title="Write your model and training loop">
+    Start with a standard PyTorch model. DeepSpeed wraps any `torch.nn.Module`, so no model changes are needed. Here's a minimal example:
 
-### Step 3: Go live
+    ```python
+    # train.py
+    import argparse
+    import torch
+    import deepspeed
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    class SimpleModel(torch.nn.Module):
+        def __init__(self, hidden_dim, output_dim):
+            super().__init__()
+            self.linear = torch.nn.Linear(hidden_dim, output_dim)
+
+        def forward(self, x):
+            return self.linear(x)
+
+    def main():
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--local_rank", type=int, default=-1)
+        # Add your deepspeed config argument
+        parser = deepspeed.add_config_arguments(parser)
+        args = parser.parse_args()
+
+        model = SimpleModel(hidden_dim=1024, output_dim=10)
+        params = model.parameters()
+
+        # Initialize DeepSpeed
+        model_engine, optimizer, _, _ = deepspeed.initialize(
+            args=args,
+            model=model,
+            model_parameters=params
+        )
+
+        # Training loop
+        data = torch.randn(16, 1024, device=model_engine.local_rank)
+        labels = torch.randint(0, 10, (16,), device=model_engine.local_rank)
+        criterion = torch.nn.CrossEntropyLoss()
+
+        for step in range(100):
+            outputs = model_engine(data)
+            loss = criterion(outputs, labels)
+
+            model_engine.backward(loss)
+            model_engine.step()
+
+            if step % 10 == 0 and model_engine.local_rank == 0:
+                print(f"step={step}, loss={loss.item():.4f}")
+
+    if __name__ == "__main__":
+        main()
+    ```
+
+    The key change from standard PyTorch is replacing your optimizer and calling `model_engine.backward(loss)` and `model_engine.step()` instead of `optimizer.zero_grad()`, `loss.backward()`, and `optimizer.step()`.
+  </Step>
+
+  <Step title="Create a DeepSpeed config file">
+    Create `ds_config.json` in the same directory as your training script. This config enables ZeRO Stage 2 with FP16 mixed precision:
+
+    ```json
+    {
+      "train_batch_size": 16,
+      "gradient_accumulation_steps": 1,
+      "optimizer": {
+        "type": "Adam",
+        "params": {
+          "lr": 3e-4,
+          "betas": [0.9, 0.999],
+          "eps": 1e-8,
+          "weight_decay": 0
+        }
+      },
+      "fp16": {
+        "enabled": true,
+        "loss_scale": 0,
+        "loss_scale_window": 1000,
+        "initial_scale_power": 16,
+        "hysteresis": 2,
+        "min_loss_scale": 1
+      },
+      "zero_optimization": {
+        "stage": 2,
+        "allgather_partitions": true,
+        "allgather_bucket_size": 2e8,
+        "overlap_comm": true,
+        "reduce_scatter": true,
+        "reduce_bucket_size": 2e8,
+        "contiguous_gradients": true
+      }
+    }
+    ```
+
+    What each section does:
+
+    - **`train_batch_size`** — the effective global batch size (across all GPUs and gradient accumulation steps)
+    - **`optimizer`** — DeepSpeed manages the optimizer based on this config; you don't create one manually
+    - **`fp16`** — enables automatic mixed-precision training with dynamic loss scaling
+    - **`zero_optimization`** — enables ZeRO Stage 2, which partitions optimizer states and gradients across data parallel ranks
+
+    <Tip>
+      `loss_scale: 0` means dynamic loss scaling, which adjusts automatically. This is the recommended default for FP16 training.
+    </Tip>
+  </Step>
+
+  <Step title="Launch training">
+    Use the `deepspeed` launcher to start distributed training. On a single node with all available GPUs:
+
+    ```bash
+    deepspeed train.py --deepspeed_config ds_config.json
+    ```
+
+    To use a specific number of GPUs:
+
+    ```bash
+    deepspeed --num_gpus 4 train.py --deepspeed_config ds_config.json
+    ```
+
+    To target specific GPU IDs:
+
+    ```bash
+    deepspeed --include localhost:0,1,2,3 train.py --deepspeed_config ds_config.json
+    ```
+
+    You can also use `CUDA_VISIBLE_DEVICES` to control which devices are used:
+
+    ```bash
+    CUDA_VISIBLE_DEVICES=0,1 deepspeed train.py --deepspeed_config ds_config.json
+    ```
+  </Step>
+
+  <Step title="Add checkpointing (optional)">
+    DeepSpeed handles saving and restoring the full training state — model weights, optimizer states, and the learning rate scheduler — through two calls:
+
+    ```python
+    # Save a checkpoint
+    ckpt_id = loss.item()
+    model_engine.save_checkpoint(save_dir="./checkpoints", tag=ckpt_id)
+
+    # Load a checkpoint
+    _, client_sd = model_engine.load_checkpoint(load_dir="./checkpoints", tag=ckpt_id)
+    ```
+
+    You can also pass a custom dictionary (`client_sd`) to save extra state like the current step:
+
+    ```python
+    client_sd = {"step": step}
+    model_engine.save_checkpoint("./checkpoints", ckpt_id, client_sd=client_sd)
+
+    # Later, load it back
+    _, client_sd = model_engine.load_checkpoint("./checkpoints", ckpt_id)
+    step = client_sd["step"]
+    ```
+
+    <Warning>
+      All processes must call `save_checkpoint` and `load_checkpoint`, not just rank 0. Each process saves its own partition of the model and optimizer states. Calling it from rank 0 only will cause the job to hang.
+    </Warning>
+  </Step>
+</Steps>
+
+## Understanding ZeRO Stage 2
+
+ZeRO (Zero Redundancy Optimizer) reduces memory usage by eliminating redundant copies of data across GPUs. The three stages each partition a different type of state:
+
+| Stage | What's partitioned | Memory reduction |
+|---|---|---|
+| Stage 1 | Optimizer states | Up to 4x |
+| **Stage 2** | Optimizer states + gradients | **Up to 8x** |
+| Stage 3 | Optimizer states + gradients + model parameters | Linear with GPU count |
+
+**Stage 2 is the recommended starting point.** It provides significant memory savings with minimal communication overhead, allowing you to increase batch size or train larger models without changing your model code.
+
+Use Stage 3 when Stage 2 still doesn't fit the model in memory. Use Stage 1 if communication is a bottleneck and you want to minimize it while still reducing memory.
+
+## Multi-node training
+
+For training across multiple nodes, create a hostfile listing your machines and their GPU counts:
+
+```
+worker-1 slots=8
+worker-2 slots=8
+```
+
+Then launch with:
+
+```bash
+deepspeed --hostfile hostfile train.py --deepspeed_config ds_config.json
+```
+
+Each machine must have DeepSpeed installed and be accessible via passwordless SSH from the launch node.
+
+In environments where passwordless SSH isn't available (like Kubernetes), you can launch DeepSpeed on each node separately using the `--no_ssh` flag:
+
+```bash
+# Run this on each node, with the correct --node_rank for each
+deepspeed --hostfile hostfile --no_ssh --node_rank 0 \
+  --master_addr <leader-ip> --master_port 29500 \
+  train.py --deepspeed_config ds_config.json
+```
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="ZeRO optimization" icon="memory" href="/training/zero-optimization">
+    Learn when to use each ZeRO stage and how to configure ZeRO-Infinity for CPU and NVMe offloading
+  </Card>
+  <Card title="Mixed precision" icon="sliders" href="/training/mixed-precision">
+    Configure FP16 and BF16 training, loss scaling, and gradient clipping
+  </Card>
+  <Card title="3D parallelism" icon="cubes" href="/training/parallelism">
+    Combine data, tensor, and pipeline parallelism to scale beyond a single node
+  </Card>
+  <Card title="Configuration reference" icon="gear" href="/configuration/config-json">
+    Complete reference for all DeepSpeed JSON configuration options
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

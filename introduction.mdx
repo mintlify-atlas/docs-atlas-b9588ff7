@@ -1,0 +1,101 @@
+---
+title: "Introduction"
+description: "DeepSpeed is an open-source deep learning optimization library for PyTorch that makes large-scale model training and inference easy, efficient, and effective."
+---
+
+DeepSpeed wraps your existing PyTorch model and optimizer, and handles the complexity of distributed training, memory optimization, and mixed-precision computation for you. It enabled some of the world's largest language models — including [Megatron-Turing NLG (530B)](https://www.microsoft.com/en-us/research/blog/using-deepspeed-and-megatron-to-train-megatron-turing-nlg-530b-the-worlds-largest-and-most-powerful-generative-language-model/) and [BLOOM (176B)](https://huggingface.co/blog/bloom-megatron-deepspeed) — and is actively used across academia and industry to train models at scales that would otherwise require far more hardware.
+
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install DeepSpeed via pip and verify your environment
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Run your first DeepSpeed training job in minutes
+  </Card>
+</CardGroup>
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="ZeRO optimization" icon="memory">
+    Zero Redundancy Optimizer partitions optimizer states, gradients, and parameters across GPUs to eliminate memory redundancy. ZeRO-Infinity extends this to NVMe storage, enabling models too large to fit in GPU or CPU memory.
+  </Card>
+  <Card title="3D parallelism" icon="cubes">
+    Combine data parallelism, tensor parallelism, and pipeline parallelism to scale training across thousands of GPUs with near-linear efficiency.
+  </Card>
+  <Card title="Mixed precision training" icon="sliders">
+    Automatic FP16 and BF16 training with loss scaling, so you can cut memory usage in half without writing any precision-management code.
+  </Card>
+  <Card title="Mixture of Experts" icon="network-wired">
+    DeepSpeed-MoE enables efficient training and inference of sparse MoE architectures, scaling to trillion-parameter models without a proportional compute cost.
+  </Card>
+  <Card title="Inference optimization" icon="bolt">
+    DeepSpeed-Inference provides kernel-level optimizations for transformer inference, including quantization and tensor parallelism across multiple GPUs.
+  </Card>
+  <Card title="Communication optimization" icon="arrows-left-right-to-line">
+    ZeRO++ reduces collective communication volume by up to 4x using quantized weights and hierarchical partitioning, dramatically improving throughput on bandwidth-constrained clusters.
+  </Card>
+</CardGroup>
+
+## Hardware support
+
+DeepSpeed runs on a wide range of hardware accelerators and is regularly tested on each:
+
+| Hardware | Accelerator | Status |
+|---|---|---|
+| NVIDIA Pascal, Volta, Ampere, Hopper | `cuda` | Upstream validated |
+| AMD MI100, MI200 | `cuda` (ROCm) | Upstream validated |
+| Intel Gaudi 2 AI accelerator | `hpu` | Upstream validated |
+| Intel Data Center GPU Max series | `xpu` | Upstream validated |
+| Intel Xeon processors | `cpu` | Upstream validated |
+| Huawei Ascend NPU | `npu` | Contributor validated |
+
+<Note>
+  DeepSpeed ops (C++/CUDA extensions) are compiled just-in-time by default, so the library installs cleanly regardless of your hardware. Run `ds_report` after installation to see which ops are compatible with your system.
+</Note>
+
+## Framework integrations
+
+DeepSpeed integrates with several popular training frameworks. You can use it directly through these integrations without changing your training loop:
+
+| Framework | How to use |
+|---|---|
+| [HuggingFace Transformers](https://github.com/huggingface/transformers) | Pass `--deepspeed ds_config.json` to the `Trainer` |
+| [HuggingFace Accelerate](https://github.com/huggingface/accelerate) | Configure DeepSpeed as the distributed backend in Accelerate |
+| [PyTorch Lightning](https://lightning.ai/) | Use `strategy="deepspeed"` in the Lightning `Trainer` |
+| [MosaicML Composer](https://github.com/mosaicml/composer) | Pass a DeepSpeed config to the Composer Trainer |
+| [Determined AI](https://github.com/determined-ai/determined) | Configure DeepSpeed in the experiment config |
+
+## Notable models trained with DeepSpeed
+
+DeepSpeed has been used to train many large-scale models. A few notable examples:
+
+- **Megatron-Turing NLG (530B)** — Microsoft and NVIDIA, trained using a combination of ZeRO and Megatron-style parallelism
+- **BLOOM (176B)** — BigScience, trained with DeepSpeed + Megatron on 384 A100 GPUs
+- **Jurassic-1 (178B)** — AI21 Labs
+- **GLM (130B)** — Tsinghua University
+- **YaLM (100B)** — Yandex
+- **GPT-NeoX (20B)** — EleutherAI
+- **AlexaTM (20B)** — Amazon
+
+## How DeepSpeed works
+
+At its core, DeepSpeed provides a training engine that wraps any `torch.nn.Module`. You initialize it once with `deepspeed.initialize()`, and then use the returned engine object the same way you would use your original model:
+
+```python
+import deepspeed
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    args=args,
+    model=model,
+    model_parameters=params,
+    config="ds_config.json"
+)
+
+for batch in data_loader:
+    loss = model_engine(batch)
+    model_engine.backward(loss)
+    model_engine.step()
+```
+
+DeepSpeed manages gradient averaging, loss scaling, learning rate scheduling, and checkpointing automatically. The configuration file controls which optimizations are active — no code changes are needed to switch between ZeRO stages or enable mixed precision.

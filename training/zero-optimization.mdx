@@ -1,0 +1,293 @@
+---
+title: "ZeRO Optimization"
+description: "Memory-efficient training at any scale using ZeRO stage partitioning, CPU/NVMe offloading, and quantized communication."
+keywords: ["ZeRO", "ZeRO-Offload", "ZeRO-Infinity", "ZeRO++", "memory optimization", "large model training"]
+---
+
+ZeRO (Zero Redundancy Optimizer) leverages the aggregate memory of all available devices to eliminate redundancy in model training states. Instead of each GPU holding a full copy of optimizer states, gradients, and parameters, ZeRO partitions them across the data parallel group — reducing per-device memory linearly with the number of GPUs.
+
+ZeRO requires no model code changes. All configuration is done through the DeepSpeed JSON config.
+
+## How ZeRO stages work
+
+ZeRO applies progressively deeper partitioning across three stages:
+
+| Stage | What is partitioned | Memory savings |
+|-------|-------------------|----------------|
+| Stage 1 | Optimizer states (fp32 weights, Adam moments) | Up to 4x |
+| Stage 2 | Optimizer states + gradients | Up to 8x |
+| Stage 3 | Optimizer states + gradients + parameters | Linear with GPU count |
+
+<Tabs>
+  <Tab title="Stage 1">
+    Stage 1 partitions the optimizer states (for Adam: 32-bit weights, first and second moment estimates) across all data parallel ranks. Each rank updates only its portion of the optimizer state.
+
+    This enables training a 1.5B parameter GPT-2 model on 8 V100 GPUs. Without ZeRO, Adam optimizer states alone consume 18 GB — more than half of a 32 GB GPU. With Stage 1 across 8 GPUs, per-device optimizer state memory drops to 2.25 GB.
+
+    ```json
+    {
+      "zero_optimization": {
+        "stage": 1,
+        "reduce_bucket_size": 5e8
+      }
+    }
+    ```
+
+    `reduce_bucket_size` controls how many gradient elements are reduced at a time (default 500M elements).
+  </Tab>
+  <Tab title="Stage 2">
+    Stage 2 adds gradient partitioning on top of Stage 1. The reduced 16-bit gradients are also partitioned so each rank retains only the gradients corresponding to its optimizer state slice.
+
+    This enables training a 10B parameter GPT-2 model on 32 V100 GPUs with activation checkpointing.
+
+    ```json
+    {
+      "zero_optimization": {
+        "stage": 2,
+        "contiguous_gradients": true,
+        "overlap_comm": true,
+        "reduce_scatter": true,
+        "reduce_bucket_size": 5e8,
+        "allgather_bucket_size": 5e8
+      }
+    }
+    ```
+
+    - `contiguous_gradients`: copies gradients into a contiguous buffer to reduce memory fragmentation during the backward pass.
+    - `overlap_comm`: overlaps gradient reduction with backward computation for better throughput.
+    - `reduce_scatter`: uses reduce-scatter instead of allreduce to average gradients.
+  </Tab>
+  <Tab title="Stage 3">
+    Stage 3 partitions model parameters across all ranks in addition to optimizer states and gradients. Parameters are automatically gathered before use in forward/backward passes and released afterward.
+
+    Stage 3 enables training models with hundreds of billions of parameters and forms the foundation of ZeRO-Infinity.
+
+    ```json
+    {
+      "zero_optimization": {
+        "stage": 3,
+        "contiguous_gradients": true,
+        "overlap_comm": true,
+        "reduce_scatter": true,
+        "reduce_bucket_size": 1e7,
+        "stage3_max_live_parameters": 1e9,
+        "stage3_max_reuse_distance": 1e9,
+        "stage3_prefetch_bucket_size": 1e7,
+        "stage3_param_persistence_threshold": 1e5
+      }
+    }
+    ```
+
+    Key Stage 3 parameters:
+
+    | Parameter | Description | Default |
+    |-----------|-------------|---------|
+    | `stage3_max_live_parameters` | Maximum parameters resident per GPU before releasing | 1e9 |
+    | `stage3_max_reuse_distance` | Don't release a parameter if it will be reused within this many parameters | 1e9 |
+    | `stage3_prefetch_bucket_size` | Elements to fetch ahead of use | 5e7 |
+    | `stage3_param_persistence_threshold` | Don't partition parameters smaller than this | 1e5 |
+  </Tab>
+</Tabs>
+
+## Initializing models with ZeRO-3
+
+With Stage 3, constructing the full model on a single GPU before partitioning it defeats the purpose — the model may not fit. Use `deepspeed.zero.Init` to allocate and immediately partition parameters during construction:
+
+```python
+import deepspeed
+
+with deepspeed.zero.Init(data_parallel_group=mpu.get_data_parallel_group(),
+                         remote_device=args.remote_device,
+                         enabled=args.zero_stage == 3):
+    model = MyLargeModel()
+```
+
+For parameters that need custom initialization after construction, use `deepspeed.zero.GatheredParameters` to temporarily gather the shards:
+
+```python
+self.position_embeddings = torch.nn.Embedding(max_seq_len, hidden_size)
+with deepspeed.zero.GatheredParameters(self.position_embeddings.weight,
+                                       modifier_rank=0):
+    # All ranks briefly hold the full parameter for initialization.
+    init_method(self.position_embeddings.weight)
+```
+
+The `modifier_rank` argument ensures all ranks end up with a consistent view of the modified data.
+
+## ZeRO-Offload
+
+ZeRO-Offload moves optimizer state and computation from the GPU to the host CPU, enabling large model training on a single GPU. It uses `DeepSpeedCPUAdam`, a fused CPU Adam implementation that is 5–7x faster than the standard PyTorch Adam.
+
+ZeRO-Offload is available for Stage 2 (optimizer states + gradients) and Stage 3 (all states).
+
+<CodeGroup>
+
+```json Stage 2 offload (CPU)
+{
+  "zero_optimization": {
+    "stage": 2,
+    "offload_optimizer": {
+      "device": "cpu"
+    },
+    "contiguous_gradients": true,
+    "overlap_comm": true
+  }
+}
+```
+
+```json Stage 3 offload (CPU + params)
+{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "cpu"
+    },
+    "offload_param": {
+      "device": "cpu"
+    },
+    "contiguous_gradients": true,
+    "overlap_comm": true
+  }
+}
+```
+
+</CodeGroup>
+
+<Tip>
+Pass `--bind_cores_to_rank` to the `deepspeed` launcher when using CPU offload. This divides physical CPU cores evenly among ranks and sets `OMP_NUM_THREADS` accordingly, giving each rank a dedicated set of cores for the CPU Adam computation.
+</Tip>
+
+## ZeRO-Infinity
+
+ZeRO-Infinity extends ZeRO-3 with NVMe offload support via the *infinity offload engine*, enabling models that exceed total CPU memory. It also improves bandwidth utilization and computation-communication overlap compared to ZeRO-Offload.
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "contiguous_gradients": true,
+    "stage3_max_live_parameters": 1e9,
+    "stage3_max_reuse_distance": 1e9,
+    "stage3_prefetch_bucket_size": 1e7,
+    "stage3_param_persistence_threshold": 1e5,
+    "reduce_bucket_size": 1e7,
+    "sub_group_size": 1e9,
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme"
+    },
+    "offload_param": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme"
+    }
+  }
+}
+```
+
+`sub_group_size` controls the tile size for parameter processing, allowing extremely large layers to be processed in chunks that fit in memory.
+
+<Note>
+NVMe offload requires a fast local NVMe drive. Network-attached storage will likely bottleneck training. Use `device: "cpu"` if NVMe is unavailable.
+</Note>
+
+## ZeRO++
+
+ZeRO++ reduces the communication volume of ZeRO-3 by up to 4x through three independent optimizations:
+
+| Component | Description |
+|-----------|-------------|
+| `qwZ` (quantized weights) | Block quantization of weight all-gathers from FP16 → INT8, halving communication volume |
+| `hpZ` (hierarchical partitioning) | Secondary partitioning within a node eliminates inter-node all-gathers during the backward pass |
+| `qgZ` (quantized gradients) | Replaces gradient allreduce with a quantized all-to-all, reducing gradient communication |
+
+All three components can be enabled independently or together:
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "reduce_bucket_size": 10000000,
+    "reduce_scatter": true,
+
+    "zero_quantized_weights": true,
+    "zero_hpz_partition_size": 16,
+    "zero_quantized_gradients": true,
+
+    "contiguous_gradients": true,
+    "overlap_comm": true
+  }
+}
+```
+
+Set `zero_hpz_partition_size` to the number of GPUs per node (e.g., 16 for a DGX A100). This confines backward pass all-gathers to within the node's NVLink domain.
+
+<Warning>
+ZeRO++ requires ZeRO Stage 3. The `zero_hpz_partition_size` value must divide evenly into the total world size.
+</Warning>
+
+## Extracting weights from ZeRO checkpoints
+
+<Tabs>
+  <Tab title="ZeRO-2">
+    Under ZeRO-2, `state_dict` contains the full fp16 model weights and can be saved normally:
+
+    ```python
+    torch.save(model.state_dict(), "model.pt")
+    ```
+  </Tab>
+  <Tab title="ZeRO-3 (fp16)">
+    Under ZeRO-3, parameters are partitioned across GPUs and not in `state_dict`. Enable consolidation before saving:
+
+    ```json
+    {
+      "zero_optimization": {
+        "stage3_gather_16bit_weights_on_model_save": true
+      }
+    }
+    ```
+
+    ```python
+    # Save using the DeepSpeed engine method
+    engine.save_16bit_model(output_dir, output_file)
+    ```
+  </Tab>
+  <Tab title="FP32 offline conversion">
+    Convert a ZeRO checkpoint to fp32 weights offline without GPUs:
+
+    ```bash
+    cd /path/to/checkpoint_dir
+    ./zero_to_fp32.py . pytorch_model.bin
+    ```
+
+    Or load directly into a model in Python:
+
+    ```python
+    from deepspeed.utils.zero_to_fp32 import load_state_dict_from_zero_checkpoint
+
+    fp32_model = load_state_dict_from_zero_checkpoint(model, checkpoint_dir)
+    ```
+
+    The `zero_to_fp32.py` script is created automatically when you save a DeepSpeed checkpoint.
+  </Tab>
+</Tabs>
+
+## Memory savings summary
+
+The table below shows approximate per-GPU memory for a model with `Ψ` parameters trained with Adam on `N` GPUs (mixed precision, fp16 model + fp32 optimizer states):
+
+| Configuration | Optimizer states | Gradients | Parameters | Total |
+|---------------|-----------------|-----------|-----------|-------|
+| Baseline DDP | 12Ψ | 2Ψ | 2Ψ | 16Ψ |
+| ZeRO Stage 1 | 12Ψ/N | 2Ψ | 2Ψ | 4Ψ + 12Ψ/N |
+| ZeRO Stage 2 | 12Ψ/N | 2Ψ/N | 2Ψ | 2Ψ + 14Ψ/N |
+| ZeRO Stage 3 | 12Ψ/N | 2Ψ/N | 2Ψ/N | 16Ψ/N |
+| ZeRO-Infinity | ~0 (NVMe) | ~0 (NVMe) | ~0 (NVMe) | minimal |
+
+<CardGroup cols={2}>
+  <Card title="Pipeline Parallelism" icon="arrow-right" href="/training/pipeline-parallelism">
+    Combine ZeRO-1 with pipeline parallelism for 3D parallel training.
+  </Card>
+  <Card title="Mixed Precision" icon="cpu" href="/training/mixed-precision">
+    Configure FP16 and BF16 training to work alongside ZeRO.
+  </Card>
+</CardGroup>

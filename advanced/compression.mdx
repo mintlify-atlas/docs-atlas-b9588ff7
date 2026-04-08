@@ -1,0 +1,512 @@
+---
+title: "Model Compression"
+description: "Reduce model size and inference latency using DeepSpeed's composable compression library: quantization, pruning, knowledge distillation, and layer reduction."
+---
+
+DeepSpeed Compression is a library built to make model compression accessible to researchers and practitioners. It provides seven complementary methods that can be composed together to achieve dramatic reductions in model size and inference latency with minimal accuracy loss.
+
+<Note>
+DeepSpeed Compression requires DeepSpeed >= 0.7.0. Install with `pip install deepspeed`.
+</Note>
+
+## Compression Methods Overview
+
+| Method | Type | Best For |
+|--------|------|----------|
+| Layer Reduction | Structured | Deep transformer models; pre-training distillation |
+| Weight Quantization | Mixed-precision | Memory reduction; INT8/INT4 inference |
+| Activation Quantization | Mixed-precision | Compute efficiency on quantization-aware hardware |
+| Sparse Pruning | Unstructured / Structured | Over-parameterized models |
+| Row Pruning | Structured | FFN layers in transformers |
+| Head Pruning | Structured | Multi-head attention |
+| Channel Pruning | Structured | Convolutional (CV) networks |
+
+---
+
+## Core API
+
+All compression methods share a two-function client API.
+
+### `init_compression`
+
+Replaces eligible `Linear` / `Conv2d` layers with compression-aware modules according to your DeepSpeed config:
+
+```python
+from deepspeed.compression.compress import init_compression
+
+# After model creation, before training
+model = init_compression(model, deepspeed_config="ds_config.json")
+```
+
+```python
+def init_compression(model, deepspeed_config, teacher_model=None, mpu=None):
+    """
+    Args:
+        model: torch.nn.Module to compress
+        deepspeed_config: path to ds_config.json or a config dict
+        teacher_model: required when layer_reduction is enabled
+        mpu: model parallelism unit for row/column parallel layers
+    """
+```
+
+### `redundancy_clean`
+
+After training, removes compression scaffolding (masks, fake-quantize wrappers) and produces a clean model with the compressed weights baked in:
+
+```python
+from deepspeed.compression.compress import redundancy_clean
+
+model = redundancy_clean(model, deepspeed_config="ds_config.json")
+torch.save(model.state_dict(), "compressed_model.pt")
+```
+
+### Typical Training Loop
+
+```python
+import deepspeed
+from deepspeed.compression.compress import init_compression, redundancy_clean
+
+# 1. Initialize model
+model = MyTransformer(config)
+
+# 2. Apply compression wrappers (before deepspeed.initialize)
+model = init_compression(model, deepspeed_config="ds_config.json")
+
+# 3. Initialize DeepSpeed engine
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    model_parameters=model.parameters(),
+    config="ds_config.json",
+)
+
+# 4. Train as normal
+for step, batch in enumerate(dataloader):
+    loss = model_engine(batch)
+    model_engine.backward(loss)
+    model_engine.step()
+
+# 5. Clean and export
+model_engine = redundancy_clean(model_engine, "ds_config.json")
+```
+
+---
+
+## Weight Quantization
+
+Weight quantization maps FP32/FP16 weights to lower-precision representations (INT8, INT4, INT1). DeepSpeed uses a group-wise quantization scheme for fine-grained control.
+
+```json
+{
+  "compression_training": {
+    "weight_quantization": {
+      "shared_parameters": {
+        "enabled": true,
+        "quantizer_kernel": false,
+        "schedule_offset": 1000,
+        "quantize_groups": 64,
+        "quantize_verbose": false,
+        "quantization_type": "symmetric",
+        "quantize_weight_in_forward": false,
+        "rounding": "nearest",
+        "fp16_mixed_quantize": {
+          "enabled": false,
+          "quantize_change_ratio": 0.001
+        }
+      },
+      "different_groups": {
+        "wq1": {
+          "params": {
+            "start_bits": 8,
+            "target_bits": 8,
+            "quantization_period": 0
+          },
+          "modules": ["attention.self", "intermediate", "output.dense"]
+        }
+      }
+    }
+  }
+}
+```
+
+<Tabs>
+  <Tab title="INT8 (FP16 training)">
+    ```json
+    {
+      "compression_training": {
+        "weight_quantization": {
+          "shared_parameters": {
+            "enabled": true,
+            "quantize_groups": 64,
+            "schedule_offset": 0,
+            "quantize_weight_in_forward": false
+          },
+          "different_groups": {
+            "wq1": {
+              "params": {
+                "start_bits": 8,
+                "target_bits": 8,
+                "quantization_period": 0
+              },
+              "modules": ["attention.self", "intermediate", "output.dense"]
+            }
+          }
+        }
+      },
+      "fp16": { "enabled": true }
+    }
+    ```
+  </Tab>
+  <Tab title="INT1 extreme (FP32 training)">
+    ```json
+    {
+      "compression_training": {
+        "weight_quantization": {
+          "shared_parameters": {
+            "enabled": true,
+            "quantize_groups": 1,
+            "schedule_offset": 0,
+            "quantize_weight_in_forward": true
+          },
+          "different_groups": {
+            "wq1": {
+              "params": {
+                "start_bits": 1,
+                "target_bits": 1,
+                "quantization_period": 0
+              },
+              "modules": ["attention.self", "intermediate", "output.dense"]
+            }
+          }
+        }
+      },
+      "fp16": { "enabled": false }
+    }
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+Set `quantize_weight_in_forward: true` for FP32 optimizer training, `false` for FP16. Under FP16, use larger `quantize_groups` (e.g., 64) to stabilize training at very low bit widths.
+</Note>
+
+---
+
+## Activation Quantization
+
+Activation quantization maps layer inputs from FP32/FP16 to lower precision at inference time.
+
+```json
+{
+  "compression_training": {
+    "activation_quantization": {
+      "shared_parameters": {
+        "enabled": true,
+        "quantization_type": "symmetric",
+        "range_calibration": "dynamic",
+        "schedule_offset": 1000
+      },
+      "different_groups": {
+        "aq1": {
+          "params": {
+            "bits": 8
+          },
+          "modules": ["attention.self", "intermediate", "output.dense"]
+        }
+      }
+    }
+  }
+}
+```
+
+The `range_calibration` option controls how the quantization range is computed:
+
+| Value | Behavior |
+|-------|----------|
+| `"dynamic"` | Per-token (transformer) or per-image (CNN) range computed on-the-fly |
+| `"static"` | Fixed range determined from calibration data |
+
+---
+
+## Pruning
+
+### Sparse Pruning
+
+Sparse pruning zeroes out individual weight elements. Supports L1 norm, top-k magnitude, and `snip_momentum` (gradient-based) methods.
+
+```json
+{
+  "compression_training": {
+    "sparse_pruning": {
+      "shared_parameters": {
+        "enabled": true,
+        "method": "l1",
+        "schedule_offset": 5000
+      },
+      "different_groups": {
+        "sp1": {
+          "params": {
+            "dense_ratio": 0.5
+          },
+          "modules": ["attention.self", "intermediate"]
+        }
+      }
+    }
+  }
+}
+```
+
+<Tip>
+When using `method: "topk"`, set `schedule_offset` to at least 10% of total training steps so the model first learns before pruning begins.
+</Tip>
+
+### Row Pruning
+
+Row pruning zeros entire rows in linear weight matrices — enabling hardware speedup for FFN layers in transformers.
+
+```json
+{
+  "compression_training": {
+    "row_pruning": {
+      "shared_parameters": {
+        "enabled": true,
+        "method": "topk",
+        "schedule_offset": 1000
+      },
+      "different_groups": {
+        "rp1": {
+          "params": {
+            "dense_ratio": 0.5
+          },
+          "modules": ["intermediate.dense"],
+          "related_modules": [["layer.\\w+.output.dense"]]
+        }
+      }
+    }
+  }
+}
+```
+
+### Head Pruning
+
+Head pruning removes entire attention heads. Pruning the output projection matrix (`attention.output.dense`) automatically prunes the associated Q/K/V matrices.
+
+```json
+{
+  "compression_training": {
+    "head_pruning": {
+      "shared_parameters": {
+        "enabled": true,
+        "method": "topk",
+        "schedule_offset": 1000,
+        "num_heads": 12
+      },
+      "different_groups": {
+        "hp1": {
+          "params": {
+            "dense_ratio": 0.5
+          },
+          "modules": ["attention.output.dense"],
+          "related_modules": [["self.query", "self.key", "self.value"]]
+        }
+      }
+    }
+  }
+}
+```
+
+### Channel Pruning
+
+Channel pruning targets convolutional networks, removing output channels from `Conv2d` layers.
+
+```json
+{
+  "compression_training": {
+    "channel_pruning": {
+      "shared_parameters": {
+        "enabled": true,
+        "method": "topk",
+        "schedule_offset": 1000
+      },
+      "different_groups": {
+        "cp1": {
+          "params": {
+            "dense_ratio": 0.5
+          },
+          "modules": ["layer1.0.conv1"],
+          "related_modules": [["layer1.0.conv2"]]
+        }
+      }
+    }
+  }
+}
+```
+
+---
+
+## Layer Reduction (Knowledge Distillation)
+
+Layer reduction reduces the number of transformer hidden layers while using a teacher model to guide the student via knowledge distillation.
+
+```json
+{
+  "compression_training": {
+    "layer_reduction": {
+      "enabled": true,
+      "keep_number_layer": 6,
+      "teacher_layer": [1, 3, 5, 7, 9, 11],
+      "other_module_name": ["bert.pooler", "bert.embeddings", "classifier"]
+    }
+  }
+}
+```
+
+| Option | Description |
+|--------|-------------|
+| `keep_number_layer` | Number of hidden layers in the student model |
+| `teacher_layer` | Which teacher layers (0-indexed) to copy into the student |
+| `other_module_name` | Non-hidden-layer modules to copy from the teacher |
+
+The client code must set the student's layer count before calling `init_compression`:
+
+```python
+from transformers import BertConfig, BertForSequenceClassification
+from deepspeed.compression.compress import init_compression
+
+ds_config = json.load(open("ds_config.json"))
+keep_layers = ds_config["compression_training"]["layer_reduction"]["keep_number_layer"]
+
+student_config = BertConfig.from_pretrained("bert-base-uncased")
+student_config.num_hidden_layers = keep_layers
+
+student = BertForSequenceClassification(student_config)
+teacher = BertForSequenceClassification.from_pretrained("bert-base-uncased")
+
+student = init_compression(student, ds_config, teacher_model=teacher)
+```
+
+---
+
+## ZeroQuant: Post-Training INT8 Quantization
+
+ZeroQuant provides zero-cost (no training required) INT8 quantization for transformer models using layer-by-layer knowledge distillation.
+
+<CodeGroup>
+```bash BERT
+cd DeepSpeedExamples/compression/bert
+pip install -r requirements.txt
+bash bash_script/ZeroQuant/zero_quant.sh
+```
+
+```bash GPT-2
+cd DeepSpeedExamples/compression/gpt2
+pip install -r requirements.txt
+bash bash_script/run_zero_quant.sh
+```
+</CodeGroup>
+
+---
+
+## XTC: Extreme Compression Pipeline
+
+XTC (eXTreme Compression) combines layer reduction with ultra-low-bit-width (1-bit or 2-bit) weight quantization to achieve up to **50x model size reduction** while retaining ~97% of baseline accuracy on GLUE tasks.
+
+The pipeline runs in two stages:
+
+<Steps>
+
+### Stage 1: Layer Reduction
+
+Reduce a 12-layer BERT-base to 6 layers using knowledge distillation:
+
+```bash
+cd DeepSpeedExamples/compression/bert
+bash bash_script/XTC/layer_reduction.sh
+```
+
+### Stage 2: Binary/Ternary Quantization
+
+Apply 1-bit or 2-bit weight quantization to the layer-reduced student:
+
+```bash
+bash bash_script/XTC/layer_reduction_1bit.sh
+```
+
+</Steps>
+
+<Accordion title="XTC compression results on BERT (MNLI/QQP)">
+
+| Model | Layers | Bits | Size Reduction | MNLI Accuracy |
+|-------|--------|------|----------------|---------------|
+| BERT-base | 12 | 32 | 1x | 84.1% |
+| XTC | 12 | 1 | 32x | 82.9% |
+| XTC | 6 | 1 | 50x+ | 81.4% |
+
+Results from the [XTC paper (arxiv 2206.01859)](https://arxiv.org/abs/2206.01859).
+
+</Accordion>
+
+---
+
+## Full Configuration Reference
+
+<Accordion title="All compression methods in a single ds_config.json">
+
+```json
+{
+  "compression_training": {
+    "weight_quantization": {
+      "shared_parameters": {
+        "enabled": true,
+        "quantizer_kernel": false,
+        "schedule_offset": 1000,
+        "quantize_groups": 64,
+        "quantize_verbose": false,
+        "quantization_type": "symmetric",
+        "quantize_weight_in_forward": false,
+        "rounding": "nearest"
+      },
+      "different_groups": {
+        "wq1": {
+          "params": { "start_bits": 8, "target_bits": 8, "quantization_period": 0 },
+          "modules": ["attention.self", "intermediate", "output.dense"]
+        }
+      }
+    },
+    "activation_quantization": {
+      "shared_parameters": {
+        "enabled": false,
+        "quantization_type": "symmetric",
+        "range_calibration": "dynamic",
+        "schedule_offset": 1000
+      },
+      "different_groups": {
+        "aq1": {
+          "params": { "bits": 8 },
+          "modules": ["attention.self"]
+        }
+      }
+    },
+    "sparse_pruning": {
+      "shared_parameters": {
+        "enabled": false,
+        "method": "l1",
+        "schedule_offset": 5000
+      },
+      "different_groups": {
+        "sp1": {
+          "params": { "dense_ratio": 0.5 },
+          "modules": ["attention.self"]
+        }
+      }
+    },
+    "layer_reduction": {
+      "enabled": false,
+      "keep_number_layer": 6,
+      "teacher_layer": [1, 3, 5, 7, 9, 11],
+      "other_module_name": ["bert.pooler", "bert.embeddings", "classifier"]
+    }
+  }
+}
+```
+
+</Accordion>

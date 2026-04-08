@@ -1,0 +1,198 @@
+---
+title: "Parallelism Strategies"
+description: "Overview of data, tensor, pipeline, and sequence parallelism in DeepSpeed, and how to combine them for 3D parallel training."
+keywords: ["data parallelism", "tensor parallelism", "pipeline parallelism", "3D parallelism", "sequence parallelism", "model parallelism"]
+---
+
+DeepSpeed supports multiple parallelism dimensions that can be combined to scale training across thousands of GPUs. Choosing the right combination depends on model size, hardware interconnect, and batch size constraints.
+
+## Data parallelism
+
+Data parallelism (DP) is the default training mode. Each GPU holds a full copy of the model and processes a different mini-batch. Gradients are synchronized with allreduce after each backward pass.
+
+DeepSpeed extends standard data parallelism with ZeRO optimization, which eliminates the memory redundancy of holding full optimizer states, gradients, and parameters on every GPU.
+
+```json
+{
+  "train_batch_size": 256,
+  "train_micro_batch_size_per_gpu": 4,
+  "gradient_accumulation_steps": 8
+}
+```
+
+Launch with standard distributed training:
+
+```bash
+deepspeed --num_gpus 8 train.py --deepspeed_config ds_config.json
+```
+
+**When to use:** Always as the baseline. Combine with ZeRO to scale to larger models without code changes.
+
+## Tensor parallelism
+
+Tensor parallelism (TP) splits individual layers across multiple GPUs. For transformer models, this means each attention head or MLP column/row is split across `tp_size` GPUs. This requires all-reduce operations within each layer's forward and backward pass.
+
+DeepSpeed supports automatic tensor parallelism (AutoTP) via `deepspeed.module_inject`:
+
+<Steps>
+  <Step title="Configure tensor parallelism">
+    Add the `tensor_parallel` section to your DeepSpeed config:
+
+    ```json
+    {
+      "tensor_parallel": {
+        "tp_size": 4,
+        "tp_grain_size": 64
+      }
+    }
+    ```
+
+    `tp_grain_size` sets the minimum granularity for tensor slicing (must divide evenly into hidden dimension sizes).
+  </Step>
+  <Step title="Initialize the engine">
+    Pass the config to `deepspeed.initialize` as usual. DeepSpeed will automatically replace supported modules with tensor-parallel equivalents:
+
+    ```python
+    import deepspeed
+
+    model_engine, optimizer, _, _ = deepspeed.initialize(
+        args=args,
+        model=model,
+        model_parameters=model.parameters()
+    )
+    ```
+  </Step>
+  <Step title="Verify the partition">
+    Check that parameters are split across the tensor parallel group:
+
+    ```python
+    print(f"TP rank: {model_engine.mp_rank}")
+    print(f"TP world size: {model_engine.mp_world_size}")
+    ```
+  </Step>
+</Steps>
+
+**When to use:** When a single model layer does not fit in GPU memory, or when the model is too large for ZeRO-3 alone. Requires high-bandwidth interconnect (NVLink) between GPUs in the same TP group — latency-sensitive allreduce operations become a bottleneck over slow links.
+
+<Warning>
+Tensor parallelism requires modifying the model to use tensor-parallel linear layers, or using DeepSpeed's AutoTP injection for supported architectures. Models with non-standard layer structures may need manual adaptation.
+</Warning>
+
+## Pipeline parallelism
+
+Pipeline parallelism (PP) partitions model layers into sequential stages, each assigned to one or more GPUs. Data flows through stages in a pipeline schedule, with micro-batches filling the pipeline to overlap computation.
+
+DeepSpeed uses a 1F1B (one-forward-one-backward) schedule by default to minimize pipeline bubble overhead.
+
+```python
+from deepspeed.pipe import PipelineModule, LayerSpec
+
+class MyModel(PipelineModule):
+    def __init__(self, num_classes, **kwargs):
+        specs = [
+            LayerSpec(nn.Linear, 784, 256),
+            LayerSpec(nn.ReLU),
+            LayerSpec(nn.Linear, 256, 128),
+            LayerSpec(nn.ReLU),
+            LayerSpec(nn.Linear, 128, num_classes),
+        ]
+        super().__init__(layers=specs, num_stages=2, **kwargs)
+```
+
+Configure pipeline stages in the launcher:
+
+```bash
+deepspeed --num_gpus 4 train.py \
+  --pipeline-parallel-size 2 \
+  --deepspeed_config ds_config.json
+```
+
+See the [Pipeline Parallelism](/training/pipeline-parallelism) page for full API details and schedule options.
+
+**When to use:** When the model is too large for a single GPU and you have enough layers to distribute across stages. Most effective with long pipelines (many stages) and large micro-batch counts to minimize pipeline bubble overhead.
+
+## 3D parallelism
+
+3D parallelism combines data parallelism, tensor parallelism, and pipeline parallelism simultaneously. DeepSpeed's engine supports all three dimensions at once, enabling training of models with over a trillion parameters.
+
+The GPUs are arranged in a 3D grid:
+
+```
+Total GPUs = dp_size × tp_size × pp_size
+```
+
+For example, with 64 GPUs: `dp=4 × tp=4 × pp=4`.
+
+```json
+{
+  "train_batch_size": 512,
+  "train_micro_batch_size_per_gpu": 1,
+  "gradient_accumulation_steps": 32,
+  "zero_optimization": {
+    "stage": 1
+  }
+}
+```
+
+<Note>
+ZeRO Stage 1 is compatible with pipeline parallelism. ZeRO Stage 2 and 3 are not — pipeline parallelism manages its own gradient communication schedule. Use ZeRO-1 or no ZeRO when combining with pipeline parallelism.
+</Note>
+
+Launch script for 3D parallelism with Megatron-style models:
+
+```bash
+deepspeed --num_nodes 4 --num_gpus 16 pretrain.py \
+  --tensor-model-parallel-size 4 \
+  --pipeline-model-parallel-size 4 \
+  --deepspeed_config ds_config.json
+```
+
+The data parallel degree is inferred automatically: `dp = total_gpus / (tp × pp)`.
+
+## Sequence parallelism
+
+Sequence parallelism partitions the sequence dimension of activations across tensor parallel ranks. This is useful for very long context training where activations (not parameters) are the memory bottleneck.
+
+DeepSpeed integrates with Megatron-LM's sequence parallelism implementation. Enable it alongside tensor parallelism:
+
+```json
+{
+  "tensor_parallel": {
+    "tp_size": 8,
+    "sequence_parallel": true
+  }
+}
+```
+
+Sequence parallelism reduces activation memory proportionally to the tensor parallel degree, at the cost of additional allgather/reduce-scatter operations on activations during each transformer layer.
+
+## Choosing a parallelism strategy
+
+| Scenario | Recommended approach |
+|---------|---------------------|
+| Model fits in GPU memory | Data parallelism + ZeRO-1/2 |
+| Model too large for one GPU, few parameters | ZeRO-3 (data parallel) |
+| Model too large, NVLink available | ZeRO-3 or Tensor Parallel |
+| Extremely large model, many layers | Pipeline Parallel + Tensor Parallel + ZeRO-1 (3D) |
+| Very long sequences (>32k tokens) | Tensor Parallel + Sequence Parallel |
+| Limited GPU interconnect bandwidth | Pipeline Parallel (point-to-point P2P) |
+| Single GPU, large model | ZeRO-Infinity (NVMe offload) |
+
+<Tip>
+Start with data parallelism and ZeRO-2 or ZeRO-3. Add pipeline or tensor parallelism only when ZeRO alone is insufficient, as they require more careful model adaptation.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="ZeRO Optimization" icon="database" href="/training/zero-optimization">
+    Deep dive into ZeRO stages, offloading, and ZeRO++.
+  </Card>
+  <Card title="Pipeline Parallelism" icon="arrow-right" href="/training/pipeline-parallelism">
+    PipelineModule API, LayerSpec, and schedule types.
+  </Card>
+  <Card title="Mixed Precision" icon="cpu" href="/training/mixed-precision">
+    FP16 and BF16 configuration for all parallelism modes.
+  </Card>
+  <Card title="Mixture of Experts" icon="share-nodes" href="/training/mixture-of-experts">
+    Expert parallelism for sparse MoE models.
+  </Card>
+</CardGroup>

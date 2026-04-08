@@ -1,0 +1,604 @@
+---
+title: "Communication"
+description: "deepspeed.comm — a drop-in replacement for torch.distributed with built-in logging and multi-backend support"
+---
+
+## Overview
+
+`deepspeed.comm` is DeepSpeed's communication package. It exposes an API that is fully compatible with `torch.distributed` — every collective and point-to-point operation shares the same signature — so you can swap the import with no other changes to your code:
+
+```python
+# Before
+import torch.distributed as dist
+
+# After (all existing calls work unchanged)
+import deepspeed.comm as dist
+```
+
+Using `deepspeed.comm` instead of `torch.distributed` directly gives you:
+
+- **Built-in communication logging** with per-operation latency, bandwidth, and straggler analysis
+- **Automatic MPI discovery** for environments that don't set standard distributed environment variables
+- **Multi-backend support** — NCCL, Gloo, MPI, OneCCL (Intel), and HCCL (Huawei) through a unified API
+- **Accelerator-agnostic design** via `deepspeed.accelerator`, so the same code runs on CUDA, ROCm, and other backends
+
+<Note>
+All communication logging calls are **synchronous** to provide accurate timing. This can reduce throughput if your model relies heavily on asynchronous collective operations.
+</Note>
+
+---
+
+## Initialization
+
+### `init_distributed`
+
+Initialize the distributed backend. This is the main entry point and should be called before any collective operations.
+
+```python
+deepspeed.comm.init_distributed(
+    dist_backend=None,
+    auto_mpi_discovery=True,
+    distributed_port=29500,
+    verbose=True,
+    timeout=timedelta(minutes=30),
+    init_method=None,
+    dist_init_required=None,
+    config=None,
+    rank=-1,
+    world_size=-1,
+)
+```
+
+<ParamField path="dist_backend" type="str | None">
+  Torch distributed backend. Common values: `"nccl"` (GPUs), `"gloo"` (CPU), `"mpi"`. When `None`, the backend is chosen automatically by the active accelerator.
+</ParamField>
+
+<ParamField path="auto_mpi_discovery" type="bool" default="True">
+  When `True` and the standard distributed environment variables (`RANK`, `WORLD_SIZE`, `MASTER_ADDR`, etc.) are not set, DeepSpeed attempts to discover them from the MPI runtime via `mpi4py`.
+</ParamField>
+
+<ParamField path="distributed_port" type="int" default="29500">
+  Port used for the torch distributed rendezvous.
+</ParamField>
+
+<ParamField path="verbose" type="bool" default="True">
+  Enable verbose logging during initialization.
+</ParamField>
+
+<ParamField path="timeout" type="timedelta" default="timedelta(minutes=30)">
+  Timeout for operations executed against the process group. Can also be set via the `DEEPSPEED_TIMEOUT` environment variable.
+</ParamField>
+
+<ParamField path="init_method" type="str | None">
+  URL specifying how to initialize the process group (e.g. `"env://"`, `"tcp://..."`, `"file://..."`). Defaults to `"env://"` when not provided.
+</ParamField>
+
+<ParamField path="config" type="dict | None">
+  DeepSpeed configuration dictionary. Used to configure communication logging options at initialization time.
+</ParamField>
+
+<ParamField path="rank" type="int" default="-1">
+  Explicit rank for TCP or shared file-system initialization methods that require it.
+</ParamField>
+
+<ParamField path="world_size" type="int" default="-1">
+  Explicit world size for TCP or shared file-system initialization methods.
+</ParamField>
+
+**Example — standard launcher (deepspeed / torchrun):**
+
+```python
+import deepspeed.comm as dist
+
+# Environment variables are set by the launcher; just initialize.
+dist.init_distributed(dist_backend="nccl")
+
+rank = dist.get_rank()
+world_size = dist.get_world_size()
+```
+
+**Example — MPI launch without a DeepSpeed launcher:**
+
+```python
+import deepspeed.comm as dist
+
+# auto_mpi_discovery=True (default) will call mpi4py to populate env vars.
+dist.init_distributed(dist_backend="nccl", auto_mpi_discovery=True)
+```
+
+---
+
+## Backend Selection
+
+<Accordion title="Supported backends">
+
+| Backend | Constant | Best for |
+|---------|----------|----------|
+| NCCL | `"nccl"` | NVIDIA GPUs (default for CUDA) |
+| Gloo | `"gloo"` | CPU-only or fallback |
+| MPI | `"mpi"` | MPI-launched jobs |
+| OneCCL / CCL | `"ccl"` | Intel GPUs / Xeon CPUs |
+| HCCL | `"hccl"` | Huawei Ascend GPUs |
+
+The active backend is selected automatically from the accelerator when `dist_backend=None` is passed to `init_distributed`. You can inspect or override it with `set_backend()`.
+
+</Accordion>
+
+---
+
+## Collective Operations
+
+All collectives mirror the `torch.distributed` signatures and add optional `prof` and `log_name` parameters for fine-grained logging control.
+
+### `all_reduce`
+
+Reduces a tensor across all processes, replacing each process's tensor with the result.
+
+```python
+deepspeed.comm.all_reduce(
+    tensor,
+    op=ReduceOp.SUM,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="all_reduce",
+)
+```
+
+<ParamField path="tensor" type="torch.Tensor">
+  Input and output tensor. Modified in-place.
+</ParamField>
+
+<ParamField path="op" type="ReduceOp" default="ReduceOp.SUM">
+  Reduction operation. Supported: `SUM`, `PRODUCT`, `MIN`, `MAX`, `BAND`, `BOR`, `BXOR`.
+</ParamField>
+
+<ParamField path="group" type="ProcessGroup | None">
+  Process group. Defaults to the global process group.
+</ParamField>
+
+<ParamField path="async_op" type="bool" default="False">
+  If `True`, returns a `Work` handle immediately without blocking.
+</ParamField>
+
+<ParamField path="prof" type="bool" default="False">
+  If `True`, force-logs this operation even when `prof_all` is disabled.
+</ParamField>
+
+```python
+import torch
+import deepspeed.comm as dist
+
+tensor = torch.ones(4, device="cuda") * dist.get_rank()
+dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
+# tensor now contains the sum across all ranks
+```
+
+---
+
+### `all_gather`
+
+Gathers tensors from all processes into a list.
+
+```python
+deepspeed.comm.all_gather(
+    tensor_list,
+    tensor,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="all_gather",
+)
+```
+
+<ParamField path="tensor_list" type="list[torch.Tensor]">
+  Pre-allocated output list with one tensor slot per rank.
+</ParamField>
+
+<ParamField path="tensor" type="torch.Tensor">
+  Local tensor to contribute.
+</ParamField>
+
+```python
+output = [torch.zeros(4, device="cuda") for _ in range(dist.get_world_size())]
+local = torch.ones(4, device="cuda") * dist.get_rank()
+dist.all_gather(output, local)
+```
+
+---
+
+### `all_gather_into_tensor`
+
+Efficient variant that writes all gathered data into a single pre-allocated output tensor (requires PyTorch ≥ 1.13).
+
+```python
+deepspeed.comm.all_gather_into_tensor(
+    output_tensor,
+    tensor,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="all_gather_into_tensor",
+)
+```
+
+Use `allgather_fn` as a version-safe wrapper that automatically falls back to `all_gather` on older PyTorch:
+
+```python
+world_size = dist.get_world_size()
+local = torch.ones(4, device="cuda")
+output = torch.zeros(4 * world_size, device="cuda")
+dist.allgather_fn(output, local)
+```
+
+---
+
+### `reduce_scatter_tensor`
+
+Reduces then scatters a tensor across all processes (requires PyTorch ≥ 1.13).
+
+```python
+deepspeed.comm.reduce_scatter_tensor(
+    output_tensor,
+    tensor,
+    op=ReduceOp.SUM,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="reduce_scatter_tensor",
+)
+```
+
+Use `reduce_scatter_fn` as the version-safe wrapper:
+
+```python
+world_size = dist.get_world_size()
+full = torch.ones(4 * world_size, device="cuda")
+shard = torch.zeros(4, device="cuda")
+dist.reduce_scatter_fn(shard, full, op=dist.ReduceOp.SUM)
+```
+
+---
+
+### `broadcast`
+
+Broadcasts a tensor from one process to all others.
+
+```python
+deepspeed.comm.broadcast(
+    tensor,
+    src,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="broadcast",
+)
+```
+
+<ParamField path="src" type="int">
+  Rank of the source process.
+</ParamField>
+
+```python
+if dist.get_rank() == 0:
+    data = torch.tensor([1.0, 2.0, 3.0], device="cuda")
+else:
+    data = torch.zeros(3, device="cuda")
+
+dist.broadcast(data, src=0)
+```
+
+---
+
+### `reduce`
+
+Reduces a tensor to a single destination rank.
+
+```python
+deepspeed.comm.reduce(
+    tensor,
+    dst,
+    op=ReduceOp.SUM,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="reduce",
+)
+```
+
+<ParamField path="dst" type="int">
+  Destination rank that receives the reduced result.
+</ParamField>
+
+---
+
+### `reduce_scatter`
+
+Reduces then scatters using a list of tensors (legacy variant, prefer `reduce_scatter_tensor`).
+
+```python
+deepspeed.comm.reduce_scatter(
+    output,
+    input_list,
+    op=ReduceOp.SUM,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="reduce_scatter",
+)
+```
+
+---
+
+### `all_to_all_single`
+
+Scatters and gathers data from every rank to every rank using a single tensor.
+
+```python
+deepspeed.comm.all_to_all_single(
+    output,
+    tensor,
+    output_split_sizes=None,
+    input_split_sizes=None,
+    group=None,
+    async_op=False,
+    prof=False,
+    log_name="all_to_all_single",
+)
+```
+
+---
+
+### `barrier`
+
+Blocks until all processes in the group reach this point.
+
+```python
+deepspeed.comm.barrier(group=None, async_op=False, device_ids=None)
+```
+
+---
+
+## Point-to-Point Operations
+
+### `send` and `recv`
+
+Blocking point-to-point send and receive.
+
+```python
+deepspeed.comm.send(tensor, dst, group=None, tag=0)
+deepspeed.comm.recv(tensor, src=None, group=None, tag=0)
+```
+
+### `isend` and `irecv`
+
+Non-blocking (asynchronous) send and receive. Return a `Work` handle.
+
+```python
+deepspeed.comm.isend(tensor, dst, group=None, tag=0)
+deepspeed.comm.irecv(tensor, src=None, group=None, tag=0)
+```
+
+---
+
+## Process Group Utilities
+
+```python
+# Get the global rank of the current process
+dist.get_rank(group=None) -> int
+
+# Get total number of processes
+dist.get_world_size(group=None) -> int
+
+# Get local rank (= GPU device ID on the current node)
+dist.get_local_rank() -> int
+
+# Create a new process group from a list of global ranks
+dist.new_group(ranks: list[int]) -> ProcessGroup
+
+# Destroy a process group (or the default group if None)
+dist.destroy_process_group(group=None)
+
+# Check if the backend has been initialized
+dist.is_initialized() -> bool
+```
+
+---
+
+## Communication Logging
+
+DeepSpeed wraps every collective with a timing decorator (`@timed_op`) that records latency and bandwidth when logging is enabled. This is done automatically — no code changes are required beyond enabling the feature.
+
+### Configuration
+
+Enable communication logging in `ds_config.json`:
+
+```json
+{
+  "comms_logger": {
+    "enabled": true,
+    "verbose": false,
+    "prof_all": true,
+    "debug": false
+  }
+}
+```
+
+| Option | Description |
+|--------|-------------|
+| `enabled` | Activate the communication logger |
+| `verbose` | Print each operation immediately after it completes |
+| `prof_all` | Log every communication operation |
+| `prof_ops` | List of specific operation names to log (alternative to `prof_all`) |
+| `debug` | Append the calling function name to each log entry |
+
+### Programmatic configuration
+
+```python
+import deepspeed.comm as dist
+
+dist.configure(
+    enabled=True,
+    prof_all=True,
+    verbose=False,
+    debug=False,
+)
+```
+
+<ParamField path="enabled" type="bool | None">
+  Enable or disable the logger. `None` leaves the current setting unchanged.
+</ParamField>
+
+<ParamField path="prof_all" type="bool | None">
+  Log all communication operations when `True`.
+</ParamField>
+
+<ParamField path="prof_ops" type="list[str] | None">
+  Log only the named operations (e.g. `["all_reduce", "broadcast"]`).
+</ParamField>
+
+<ParamField path="verbose" type="bool | None">
+  Print each operation immediately after completion.
+</ParamField>
+
+<ParamField path="debug" type="bool | None">
+  Append the calling function name to each log entry.
+</ParamField>
+
+### `log_summary`
+
+Print and optionally return a summary of all logged communication operations.
+
+```python
+deepspeed.comm.log_summary(
+    show_straggler=False,
+    return_dict=False,
+)
+```
+
+<ParamField path="show_straggler" type="bool" default="False">
+  Include straggler analysis — the per-collective time lost waiting for the slowest rank.
+</ParamField>
+
+<ParamField path="return_dict" type="bool" default="False">
+  Return a dictionary of statistics in addition to printing. All ranks return the same data.
+</ParamField>
+
+**Example output:**
+
+```
+Comm. Op            Message Size        Count       Total Latency(ms)   Avg Latency(ms)   tput_avg (Gbps)   busbw_avg (Gbps)
+broadcast
+                    2.0 KB              146         11.12               0.08              0.43              0.41
+                    98.25 MB            1           8317.12             8317.12           0.20              0.19
+reduce_scatter_tensor
+                    678.86 MB           40          602.29              9.69              1468.06           1376.31
+```
+
+**Training loop example:**
+
+```python
+import deepspeed.comm as dist
+
+# Initialize with logging enabled
+dist.init_distributed(
+    dist_backend="nccl",
+    config={"comms_logger": {"enabled": True, "prof_all": True}},
+)
+
+for epoch in range(num_epochs):
+    dist.reset_log()  # clear stats from the previous epoch
+
+    for step, batch in enumerate(dataloader):
+        loss = model_engine(batch)
+        model_engine.backward(loss)
+        model_engine.step()
+
+    # Print per-epoch communication summary
+    stats = dist.log_summary(show_straggler=True, return_dict=True)
+    if dist.get_rank() == 0:
+        print(f"Epoch {epoch}: {stats}")
+```
+
+### Additional logging utilities
+
+```python
+# Clear all accumulated log data
+dist.reset_log()
+
+# Check whether any operations have been logged
+dist.has_comm_data() -> bool
+
+# Total number of logged operations
+dist.get_comm_operation_count() -> int
+
+# Names of operation types that have been logged
+dist.get_logged_comm_ops() -> list[str]
+```
+
+---
+
+## Full Training Example
+
+<Tabs>
+  <Tab title="Single-node (torchrun)">
+    ```python
+    import torch
+    import deepspeed.comm as dist
+
+    dist.init_distributed(dist_backend="nccl")
+
+    rank = dist.get_rank()
+    device = torch.device(f"cuda:{dist.get_local_rank()}")
+
+    # Example gradient all-reduce (handled automatically by DeepSpeed engine,
+    # shown here for illustration)
+    grads = torch.randn(1024, device=device)
+    dist.all_reduce(grads, op=dist.ReduceOp.SUM)
+    grads /= dist.get_world_size()
+
+    if rank == 0:
+        dist.log_summary()
+    ```
+  </Tab>
+  <Tab title="MPI launch">
+    ```python
+    import deepspeed.comm as dist
+
+    # auto_mpi_discovery will read rank/world_size from mpi4py
+    dist.init_distributed(dist_backend="nccl", auto_mpi_discovery=True)
+
+    # Rest of your code is identical
+    ```
+  </Tab>
+  <Tab title="Custom process groups">
+    ```python
+    import deepspeed.comm as dist
+
+    dist.init_distributed(dist_backend="nccl")
+
+    world_size = dist.get_world_size()
+    rank = dist.get_rank()
+
+    # Create two groups: [0,1] and [2,3]
+    group_a = dist.new_group([0, 1])
+    group_b = dist.new_group([2, 3])
+
+    my_group = group_a if rank < 2 else group_b
+    tensor = torch.ones(4, device="cuda") * rank
+
+    # All-reduce only within the local group
+    dist.all_reduce(tensor, group=my_group)
+    ```
+  </Tab>
+</Tabs>
+
+---
+
+## MCR-DL (Mix-and-Match Communication Runtime)
+
+MCR-DL is a research extension that provides a flexible abstraction layer over multiple communication backends, enabling mixed use of NCCL, MPI, and OneCCL within the same job. It is activated when `deepspeed.comm` is configured with a non-default backend through the accelerator abstraction.
+
+<Note>
+MCR-DL is primarily used internally by DeepSpeed when targeting non-CUDA accelerators. For standard NVIDIA GPU training, the default NCCL path via `TorchBackend` is the recommended choice.
+</Note>

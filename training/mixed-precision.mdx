@@ -1,0 +1,291 @@
+---
+title: "Mixed Precision Training"
+description: "Configure FP16 and BF16 training in DeepSpeed, including dynamic loss scaling, master weights, and hardware requirements."
+keywords: ["FP16", "BF16", "mixed precision", "loss scaling", "half precision", "bfloat16"]
+---
+
+Mixed precision training stores activations and gradients in 16-bit floating point, reducing memory consumption and enabling faster computation on Tensor Core hardware. Master weights and optimizer states are kept in FP32 to preserve numerical precision during updates.
+
+DeepSpeed provides built-in FP16 and BF16 training modes with no external dependencies. Both integrate directly with ZeRO optimization.
+
+<Warning>
+FP16 and BF16 modes are mutually exclusive. Do not enable both at the same time. Neither can be combined with the `amp` mode.
+</Warning>
+
+## FP16 training
+
+FP16 (half-precision floating point) has a narrower dynamic range than FP32, which can cause gradient underflow or overflow. DeepSpeed addresses this with automatic loss scaling.
+
+### Basic configuration
+
+```json
+{
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "min_loss_scale": 1
+  }
+}
+```
+
+Setting `loss_scale` to `0` enables **dynamic loss scaling**. DeepSpeed will automatically adjust the loss scale during training based on whether overflows are detected.
+
+### Dynamic loss scaling
+
+Dynamic loss scaling works as follows:
+
+1. Start with a loss scale of `2^initial_scale_power` (default: `2^16 = 65536`).
+2. After `loss_scale_window` steps without overflow, double the loss scale.
+3. On overflow, halve the loss scale and skip the weight update (the `hysteresis` counter delays the scale reduction to avoid thrashing).
+
+```json
+{
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "consecutive_hysteresis": false,
+    "min_loss_scale": 1
+  }
+}
+```
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `loss_scale` | Static loss scale value; `0` enables dynamic scaling | `0.0` |
+| `initial_scale_power` | Starting dynamic loss scale is `2^initial_scale_power` | `16` |
+| `loss_scale_window` | Steps between loss scale doublings | `1000` |
+| `hysteresis` | Number of overflows before halving the loss scale | `2` |
+| `consecutive_hysteresis` | Refill hysteresis counter on any non-overflow step | `false` |
+| `min_loss_scale` | Floor value for the dynamic loss scale | `1` |
+
+### Static loss scaling
+
+For training runs where you know the appropriate loss scale in advance, use a fixed value:
+
+```json
+{
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 128
+  }
+}
+```
+
+Static scaling skips the overhead of overflow detection but requires manual tuning.
+
+### Master weights in FP32
+
+By default, DeepSpeed maintains FP32 master weights for the optimizer update, even when model weights and gradients are in FP16. This is handled transparently — no code changes are required.
+
+To also keep master weights and gradients in FP16 (reducing CPU memory for ZeRO-Offload workloads):
+
+```json
+{
+  "fp16": {
+    "enabled": true,
+    "fp16_master_weights_and_grads": true
+  },
+  "zero_optimization": {
+    "stage": 2,
+    "offload_optimizer": {
+      "device": "cpu"
+    }
+  },
+  "optimizer": {
+    "type": "DeepSpeedCPUAdam"
+  }
+}
+```
+
+<Note>
+`fp16_master_weights_and_grads` requires ZeRO Stage 2 or 3 with `offload_optimizer` enabled and `DeepSpeedCPUAdam` as the optimizer. Optimizer states remain in FP32 on the CPU.
+</Note>
+
+### Complete FP16 + ZeRO-2 example
+
+```json
+{
+  "train_batch_size": 256,
+  "train_micro_batch_size_per_gpu": 4,
+  "gradient_accumulation_steps": 8,
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "min_loss_scale": 1
+  },
+  "zero_optimization": {
+    "stage": 2,
+    "contiguous_gradients": true,
+    "overlap_comm": true,
+    "reduce_scatter": true,
+    "reduce_bucket_size": 5e8,
+    "allgather_bucket_size": 5e8
+  },
+  "optimizer": {
+    "type": "AdamW",
+    "params": {
+      "lr": 3e-4,
+      "betas": [0.9, 0.999],
+      "eps": 1e-8,
+      "weight_decay": 0.01
+    }
+  }
+}
+```
+
+## BF16 training
+
+BF16 (Brain Float 16) has the same exponent range as FP32 but fewer mantissa bits. This means BF16 can represent the same range of values as FP32 without overflow, eliminating the need for loss scaling.
+
+```json
+{
+  "bf16": {
+    "enabled": true
+  }
+}
+```
+
+### BF16 vs FP16
+
+| Property | FP16 | BF16 |
+|----------|------|------|
+| Exponent bits | 5 | 8 |
+| Mantissa bits | 10 | 7 |
+| Dynamic range | Limited (needs loss scaling) | Same as FP32 |
+| Precision | Higher mantissa precision | Lower mantissa precision |
+| Loss scaling needed | Yes (dynamic or static) | No |
+| Hardware support | V100 and later | A100, H100, and later |
+
+<Warning>
+BF16 requires hardware support. NVIDIA A100 (Ampere) or H100 (Hopper) GPUs are recommended. V100 GPUs do not support BF16 natively — use FP16 on V100.
+</Warning>
+
+### BF16 master weights and optimizer states
+
+```json
+{
+  "bf16": {
+    "enabled": true,
+    "bf16_master_weights_and_grads": true,
+    "bf16_optimizer_states": true
+  }
+}
+```
+
+| Parameter | Description | Default |
+|-----------|-------------|---------|
+| `bf16_master_weights_and_grads` | Keep ZeRO master params/grads in BF16 instead of FP32 | `false` |
+| `bf16_optimizer_states` | Keep optimizer states in BF16 as well (requires `bf16_master_weights_and_grads`) | `false` |
+
+**Support matrix:**
+
+| ZeRO stage | `bf16_optimizer_states=false` | `bf16_optimizer_states=true` |
+|------------|------------------------------|------------------------------|
+| 0 | Not supported | Not supported |
+| 1/2/3 | Requires ZeRO-Offload + `DeepSpeedCPUAdam` | Supported without offload |
+
+### Complete BF16 + ZeRO-3 example
+
+```json
+{
+  "train_batch_size": 512,
+  "train_micro_batch_size_per_gpu": 2,
+  "gradient_accumulation_steps": 16,
+  "bf16": {
+    "enabled": true
+  },
+  "zero_optimization": {
+    "stage": 3,
+    "contiguous_gradients": true,
+    "overlap_comm": true,
+    "reduce_scatter": true,
+    "reduce_bucket_size": 5e8,
+    "stage3_max_live_parameters": 1e9,
+    "stage3_max_reuse_distance": 1e9,
+    "stage3_prefetch_bucket_size": 5e7,
+    "stage3_param_persistence_threshold": 1e5
+  },
+  "optimizer": {
+    "type": "AdamW",
+    "params": {
+      "lr": 1e-4,
+      "betas": [0.9, 0.95],
+      "eps": 1e-8,
+      "weight_decay": 0.1
+    }
+  }
+}
+```
+
+## Hardware requirements
+
+<Tabs>
+  <Tab title="FP16">
+    FP16 Tensor Core acceleration is available on:
+
+    - **NVIDIA V100** (Volta) — first GPU with Tensor Cores
+    - **NVIDIA A100** (Ampere) — 3rd-generation Tensor Cores
+    - **NVIDIA H100** (Hopper) — 4th-generation Tensor Cores with FP8 support
+
+    Minimum driver: CUDA 10.0 for V100, CUDA 11.0+ recommended.
+  </Tab>
+  <Tab title="BF16">
+    Native BF16 Tensor Core support requires:
+
+    - **NVIDIA A100** (Ampere) or newer
+    - **NVIDIA H100** (Hopper)
+    - **AMD MI250X** / **MI300X** (via ROCm)
+    - **Intel Gaudi** (via Habana SynapseAI)
+
+    V100 GPUs do not support BF16 in hardware. Attempting to use BF16 on V100 will fall back to software emulation, which is significantly slower.
+  </Tab>
+</Tabs>
+
+## Training loop integration
+
+DeepSpeed handles loss scaling, master weight copies, and gradient unscaling internally. Your training loop requires only minimal changes:
+
+```python
+import deepspeed
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    args=args,
+    model=model,
+    model_parameters=model.parameters()
+)
+
+for batch in dataloader:
+    inputs, labels = batch
+    outputs = model_engine(inputs)
+    loss = criterion(outputs, labels)
+
+    # DeepSpeed handles loss scaling internally
+    model_engine.backward(loss)
+    model_engine.step()
+
+    # Log the current loss scale (FP16 only)
+    if model_engine.fp16_enabled():
+        print(f"Loss scale: {optimizer.cur_scale}")
+```
+
+<Tip>
+Access the current dynamic loss scale via `optimizer.cur_scale` (not `optimizer.loss_scale`, which is used by some other frameworks). This is useful for monitoring training stability.
+</Tip>
+
+<CardGroup cols={2}>
+  <Card title="ZeRO Optimization" icon="database" href="/training/zero-optimization">
+    Combine mixed precision with ZeRO stage partitioning.
+  </Card>
+  <Card title="Parallelism Strategies" icon="table-columns" href="/training/parallelism">
+    Use mixed precision across data, tensor, and pipeline parallel configurations.
+  </Card>
+</CardGroup>

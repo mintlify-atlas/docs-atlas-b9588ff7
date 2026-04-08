@@ -1,0 +1,400 @@
+---
+title: "InferenceEngine"
+description: "DeepSpeed's optimized inference engine with tensor parallelism, kernel injection, and quantization support."
+---
+
+`InferenceEngine` wraps an `nn.Module` for optimized inference. It is created via `deepspeed.init_inference()` and provides tensor parallelism, CUDA kernel injection, mixed precision conversion, and CUDA graph support.
+
+```python
+import deepspeed
+
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+output = engine(input_ids)
+```
+
+---
+
+## deepspeed.init_inference
+
+```python
+deepspeed.init_inference(
+    model,
+    config=None,
+    **kwargs,
+)
+```
+
+Initialize a `DeepSpeedInferenceConfig` from `config` and `kwargs`, then construct an `InferenceEngine`. See [deepspeed.initialize](/api/initialize#deepspeed-init_inference) for the function signature details.
+
+---
+
+## DeepSpeedInferenceConfig
+
+All configuration for the `InferenceEngine` is expressed through `DeepSpeedInferenceConfig`. Fields can be provided as a dictionary, a JSON file path, or as keyword arguments to `deepspeed.init_inference`.
+
+### Top-level fields
+
+<ParamField path="dtype" type="torch.dtype" default="torch.float16">
+  Target data type for the model. DeepSpeed will cast the model to this type during engine initialization.
+
+  Supported values: `torch.float16` (`"fp16"`), `torch.bfloat16` (`"bf16"`), `torch.float32` (`"fp32"`), `torch.int8` (`"int8"`).
+</ParamField>
+
+<ParamField path="replace_with_kernel_inject" type="bool" default="False">
+  Also accepted as `kernel_inject`. When `True`, DeepSpeed replaces transformer layers in supported model families (BERT, GPT-2, GPT-Neo, GPT-J) with optimized CUDA kernel implementations. Cannot be used together with a user-specified `injection_policy`.
+</ParamField>
+
+<ParamField path="injection_policy" type="Dict[type, Union[str, tuple]]">
+  Also accepted as `injection_dict`. A dictionary mapping client `nn.Module` subclasses to their injection policy. Used for custom tensor-parallelism injection into non-standard model architectures.
+
+  ```python
+  from transformers.models.bert.modeling_bert import BertLayer
+
+  engine = deepspeed.init_inference(
+      model,
+      injection_policy={BertLayer: deepspeed.inference.HFBertLayerPolicy},
+  )
+  ```
+
+  The value is either a string (single layer name) or a tuple of two strings `(attention_output_proj, mlp_output_proj)` naming the linear layers to split for tensor parallelism.
+</ParamField>
+
+<ParamField path="tensor_parallel" type="DeepSpeedTPConfig">
+  Also accepted as `tp`. Tensor parallelism configuration. Expects a dictionary with the fields below.
+
+  <Expandable title="DeepSpeedTPConfig fields">
+    <ParamField path="tp_size" type="int" default="1">
+      Number of devices to split the model across using tensor parallelism.
+    </ParamField>
+
+    <ParamField path="tp_grain_size" type="int" default="64">
+      MLP and lm_head tensor parallelism size granularity. DNN libraries favor tensor sizes that are multiples of powers of 2; 64 is the default.
+    </ParamField>
+
+    <ParamField path="mpu" type="object">
+      A model parallelism unit implementing `get_{model,data}_parallel_{rank,group,world_size}()`. When provided, `tp_size` is derived from the MPU group size.
+    </ParamField>
+
+    <ParamField path="enabled" type="bool" default="True">
+      Toggle tensor parallelism on/off.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="enable_cuda_graph" type="bool" default="False">
+  Capture the inference compute graph using CUDA Graphs for faster replay. Requires PyTorch >= 1.10. Cannot be combined with tensor parallelism (`tp_size > 1`).
+</ParamField>
+
+<ParamField path="use_triton" type="bool" default="False">
+  Use Triton kernels for inference operations. Requires Triton to be installed (`pip install triton`).
+</ParamField>
+
+<ParamField path="triton_autotune" type="bool" default="False">
+  Enable Triton autotuning for optimal kernel configurations. Improves throughput at the cost of a longer first run.
+</ParamField>
+
+<ParamField path="triangular_masking" type="bool" default="True">
+  Also accepted as `tm`. Controls the type of attention mask applied in transformer layers. Application-specific — set to `False` for encoder-only models that use bidirectional attention.
+</ParamField>
+
+<ParamField path="max_out_tokens" type="int" default="1024">
+  Also accepted as `max_tokens`. Maximum number of tokens (input + output) the inference engine can process. Increase this for long-context generation tasks.
+</ParamField>
+
+<ParamField path="min_out_tokens" type="int" default="1">
+  Also accepted as `min_tokens`. Minimum number of tokens the engine guarantees it can generate. The engine raises an error with memory diagnostics if it cannot satisfy this requirement.
+</ParamField>
+
+<ParamField path="checkpoint" type="Union[str, dict]">
+  Path to a DeepSpeed-compatible checkpoint, or a JSON dict specifying load policy. Used to load weights directly into the inference engine.
+</ParamField>
+
+<ParamField path="base_dir" type="str" default='""'>
+  Root directory under which all checkpoint files exist. Can also be specified in a JSON config.
+</ParamField>
+
+<ParamField path="training_mp_size" type="int" default="1">
+  The model parallel size used during training. May differ from the inference `tp_size`. Used when loading checkpoints that were saved with a different parallelism degree.
+</ParamField>
+
+<ParamField path="moe" type="Union[bool, DeepSpeedMoEConfig]">
+  Mixture-of-Experts configuration. Pass `True` to enable with defaults, or a dict with the fields below.
+
+  <Expandable title="DeepSpeedMoEConfig fields">
+    <ParamField path="ep_size" type="int" default="1">
+      Expert-parallelism size — the number of GPUs across which experts are partitioned.
+    </ParamField>
+
+    <ParamField path="num_experts" type="list" default="[1]">
+      The global number of experts per MoE layer.
+    </ParamField>
+
+    <ParamField path="type" type="str" default='"standard"'>
+      MoE layer type. One of `"standard"` or `"residual"`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="quant" type="QuantizationConfig">
+  Quantization settings. Only effective when `dtype=torch.int8`.
+
+  <Expandable title="QuantizationConfig fields">
+    <ParamField path="activation" type="ActivationQuantConfig">
+      Activation quantization settings (`enabled`, `num_bits`, `q_type`, `q_groups`).
+    </ParamField>
+
+    <ParamField path="weight" type="WeightQuantConfig">
+      Weight quantization settings (`enabled`, `num_bits`, `q_type`, `q_groups`).
+    </ParamField>
+
+    <ParamField path="qkv" type="QKVQuantConfig">
+      QKV attention quantization settings.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="zero" type="DeepSpeedZeroConfig">
+  ZeRO configuration to use with the inference engine.
+</ParamField>
+
+<ParamField path="set_empty_params" type="bool" default="False">
+  Create the inference module with empty (uninitialized) parameter tensors rather than real weights. Useful when loading weights manually after engine initialization.
+</ParamField>
+
+<ParamField path="save_mp_checkpoint_path" type="str">
+  If set, save the loaded model as a checkpoint at this path after adjusting parallelism. Useful for converting a single-GPU checkpoint to a multi-GPU checkpoint offline to reduce startup time on subsequent runs.
+</ParamField>
+
+<ParamField path="keep_module_on_host" type="bool" default="False">
+  When loading checkpoints, keep the parameters on CPU rather than moving them to the GPU immediately. Allows for quantization on CPU before GPU transfer. Only applicable for models with injection policies or auto tensor parallelism.
+</ParamField>
+
+<ParamField path="return_tuple" type="bool" default="True">
+  Specify whether transformer layers return a tuple or a single tensor.
+</ParamField>
+
+<ParamField path="checkpoint_config" type="InferenceCheckpointConfig">
+  Also accepted as `ckpt_config`. Advanced checkpoint loading configuration.
+
+  <Expandable title="InferenceCheckpointConfig fields">
+    <ParamField path="checkpoint_dir" type="str">
+      Directory containing sharded checkpoint files.
+    </ParamField>
+
+    <ParamField path="save_mp_checkpoint_path" type="str">
+      Path to save the repartitioned checkpoint.
+    </ParamField>
+
+    <ParamField path="base_dir" type="str">
+      Base directory for checkpoint files.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+### Deprecated fields
+
+The following fields are deprecated. Use the nested config equivalents instead.
+
+| Deprecated field | Replacement |
+|---|---|
+| `mp_size` | `tensor_parallel.tp_size` |
+| `mpu` | `tensor_parallel.mpu` |
+| `ep_size` | `moe.ep_size` |
+| `expert_group` | `moe.ep_group` |
+| `expert_mp_group` | `moe.ep_mp_group` |
+| `moe_experts` | `moe.num_experts` |
+| `moe_type` | `moe.type` |
+| `replace_method` | Removed — no longer needed |
+
+---
+
+## InferenceEngine methods
+
+### forward
+
+```python
+engine.forward(*inputs, **kwargs)
+# Equivalently: engine(*inputs, **kwargs)
+```
+
+Runs the forward pass of the wrapped model using the optimized inference configuration. Mixed precision casting, CUDA graph replay, and tensor parallelism are applied transparently.
+
+**Returns:** The model output tensor or tuple, identical to the original model's output format.
+
+---
+
+### generate
+
+If the wrapped model has a `generate` method (standard on Hugging Face `GenerationMixin` models), the engine patches it to run through the inference-optimized forward pass:
+
+```python
+output = engine.generate(
+    input_ids,
+    max_new_tokens=200,
+    do_sample=True,
+    temperature=0.7,
+)
+```
+
+All Hugging Face `generate` arguments are supported. The engine's `generate` is a drop-in replacement.
+
+---
+
+## Supported model families
+
+The `replace_with_kernel_inject=True` flag enables DeepSpeed's optimized CUDA kernels for the following model families:
+
+- BERT and variants
+- GPT-2
+- GPT-Neo
+- GPT-J
+
+For other architectures, use `injection_policy` with an explicit policy mapping or set `tp_size > 1` for automatic tensor parallelism without kernel injection.
+
+---
+
+## Usage examples
+
+<CodeGroup>
+
+```python Single-GPU fp16
+import torch
+import deepspeed
+
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+)
+output = engine(input_ids=input_ids, attention_mask=mask)
+```
+
+```python Multi-GPU tensor parallelism
+import torch
+import deepspeed
+
+world_size = torch.distributed.get_world_size()
+
+engine = deepspeed.init_inference(
+    model,
+    tensor_parallel={"tp_size": world_size},
+    dtype=torch.float16,
+    replace_with_kernel_inject=True,
+)
+output = engine.generate(input_ids, max_new_tokens=256)
+```
+
+```python Custom injection policy
+import deepspeed
+from transformers.models.bloom.modeling_bloom import BloomBlock
+
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+    injection_policy={
+        BloomBlock: ("self_attention.dense", "mlp.dense_4h_to_h")
+    },
+    tensor_parallel={"tp_size": 4},
+)
+```
+
+```python Load from checkpoint
+import torch
+import deepspeed
+
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+    checkpoint="./checkpoint",
+    replace_with_kernel_inject=True,
+)
+```
+
+```python int8 quantization
+import torch
+import deepspeed
+
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.int8,
+    replace_with_kernel_inject=True,
+    quant={
+        "enabled": True,
+        "weight": {"num_bits": 8},
+        "activation": {"num_bits": 8},
+    },
+)
+```
+
+```python From config dict
+import torch
+import deepspeed
+
+config = {
+    "dtype": "fp16",
+    "tensor_parallel": {"tp_size": 4},
+    "replace_with_kernel_inject": True,
+    "max_tokens": 2048,
+    "enable_cuda_graph": False,
+}
+
+engine = deepspeed.init_inference(model, config=config)
+```
+
+</CodeGroup>
+
+---
+
+## Injection policy for custom models
+
+For transformer architectures not covered by `replace_with_kernel_inject`, you can supply a custom injection policy:
+
+```python
+injection_policy = {
+    MyTransformerLayer: ("attention.out_proj", "ffn.fc2")
+}
+
+engine = deepspeed.init_inference(
+    model,
+    injection_policy=injection_policy,
+    tensor_parallel={"tp_size": 4},
+    dtype=torch.float16,
+)
+```
+
+The dictionary maps each `nn.Module` subclass to a tuple of two strings identifying:
+1. The attention output projection layer name.
+2. The MLP/FFN output projection layer name.
+
+DeepSpeed uses these names to split the weight matrices across `tp_size` devices.
+
+<Note>
+  `injection_policy` and `replace_with_kernel_inject=True` are mutually exclusive. DeepSpeed raises an `AssertionError` if both are specified.
+</Note>
+
+---
+
+## CUDA graph support
+
+CUDA Graphs capture the GPU command sequence and replay it without CPU overhead on subsequent forward passes:
+
+```python
+engine = deepspeed.init_inference(
+    model,
+    dtype=torch.float16,
+    enable_cuda_graph=True,
+)
+
+# First forward: captures the graph (slower)
+output = engine(input_ids)
+
+# Subsequent forwards: replays the graph (faster)
+output = engine(input_ids)
+```
+
+<Warning>
+  CUDA graph capture requires **static input shapes**. Calls with different batch sizes or sequence lengths will fall back to eager execution. CUDA graphs are incompatible with tensor parallelism (`tp_size > 1`).
+</Warning>

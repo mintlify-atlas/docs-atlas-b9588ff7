@@ -1,0 +1,360 @@
+---
+title: "Mixture of Experts"
+description: "Train sparse MoE models with DeepSpeed's MoE layer API, expert parallelism, and ZeRO integration."
+keywords: ["MoE", "mixture of experts", "expert parallelism", "sparse model", "DeepSpeed-MoE", "TopK gating"]
+---
+
+Mixture of Experts (MoE) is a class of sparsely activated models where only a subset of the model's parameters are used for any given input. This allows model size to scale with sub-linear growth in compute cost. For example, a Switch Transformer with 1.6 trillion parameters requires compute comparable to a 10B dense model.
+
+DeepSpeed v0.5+ includes native MoE support with flexible expert parallelism, ZeRO integration, and a Random Token Selection technique that improves convergence.
+
+## Architecture overview
+
+In a standard MoE layer, a **gating network** routes each input token to one or more of `num_experts` expert networks. Only the selected experts compute outputs for that token:
+
+```
+Input hidden states
+        │
+   [Gating network]  ──► selects top-k experts per token
+        │
+   ┌────┴────┐
+[Expert 0] [Expert 1] ... [Expert N-1]
+        │
+   [Weighted sum of selected expert outputs]
+        │
+   Output hidden states
+```
+
+DeepSpeed uses a `TopKGate` (supporting `k=1` or `k=2`) and distributes expert computation across GPUs using expert parallelism.
+
+## MoE layer API
+
+The `deepspeed.moe.layer.MoE` class wraps any expert module and handles gating, dispatch, and aggregation:
+
+```python
+import deepspeed
+from deepspeed.moe.layer import MoE
+
+# Replace a standard linear layer with an MoE layer
+# Original:
+#   self.fc3 = nn.Linear(84, 84)
+
+# With MoE:
+expert_module = nn.Linear(84, 84)
+self.moe_layer = MoE(
+    hidden_size=84,
+    expert=expert_module,
+    num_experts=8,
+    ep_size=2,          # 2 GPUs share expert parallelism
+    k=1,                # top-1 gating
+    capacity_factor=1.0,
+    eval_capacity_factor=1.0,
+    min_capacity=4,
+    use_rts=True,       # Random Token Selection (improves convergence)
+)
+# Add a follow-up layer since MoE output dim equals hidden_size
+self.fc4 = nn.Linear(84, num_classes)
+```
+
+### Constructor parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `hidden_size` | int | required | Input (and output) dimension of the layer |
+| `expert` | `nn.Module` | required | The expert module to replicate (e.g., MLP, linear layer) |
+| `num_experts` | int | `1` | Total number of experts across all GPUs |
+| `ep_size` | int | `1` | Number of GPUs in the expert parallel group |
+| `k` | int | `1` | Top-k gating; supports `k=1` or `k=2` |
+| `capacity_factor` | float | `1.0` | Expert capacity multiplier during training |
+| `eval_capacity_factor` | float | `1.0` | Expert capacity multiplier during evaluation |
+| `min_capacity` | int | `4` | Minimum tokens per expert regardless of capacity factor |
+| `use_residual` | bool | `False` | Enable Pyramid-Residual MoE (PR-MoE) architecture |
+| `noisy_gate_policy` | str | `None` | Gating noise policy: `'Jitter'`, `'RSample'`, or `None` |
+| `drop_tokens` | bool | `True` | Drop tokens exceeding expert capacity (set to `False` for infinite capacity) |
+| `use_rts` | bool | `True` | Enable Random Token Selection for better convergence |
+| `use_tutel` | bool | `False` | Use Tutel MoE optimizations if installed |
+| `enable_expert_tensor_parallelism` | bool | `False` | Enable tensor parallelism within experts |
+
+### Forward pass
+
+The `MoE.forward()` returns a tuple of three values:
+
+```python
+output, gate_loss, expert_counts = moe_layer(hidden_states)
+```
+
+| Return value | Description |
+|-------------|-------------|
+| `output` | Tensor of shape `[batch, seq, hidden_size]` |
+| `gate_loss` | Auxiliary load-balancing loss from the gate |
+| `expert_counts` | Per-expert token counts for monitoring |
+
+Include `gate_loss` in your training loss to encourage balanced expert utilization:
+
+```python
+output, gate_loss, _ = self.moe_layer(hidden_states)
+total_loss = task_loss + gate_loss
+```
+
+## Expert parallelism
+
+Expert parallelism distributes experts across GPUs. With `num_experts=8` and `ep_size=2`, each of the 2 expert-parallel GPUs holds 4 experts. Tokens are dispatched to the correct GPU via all-to-all communication.
+
+The relationship between ranks and experts:
+
+```
+Total GPUs (world_size) = 4
+Expert parallel size (ep_size) = 2
+Number of experts = 8
+
+Result:
+  - 2 expert-parallel groups of 2 GPUs each
+  - Each GPU holds 8 / 2 = 4 experts
+  - Data parallel degree = world_size / ep_size = 2
+```
+
+```python
+import torch
+import deepspeed
+from deepspeed.moe.layer import MoE
+
+WORLD_SIZE = 4
+EP_WORLD_SIZE = 2
+NUM_EXPERTS = 8
+
+expert = nn.Linear(hidden_size, hidden_size)
+moe_layer = MoE(
+    hidden_size=hidden_size,
+    expert=expert,
+    num_experts=NUM_EXPERTS,
+    ep_size=EP_WORLD_SIZE,
+    k=1,
+)
+```
+
+### Parallelism combinations
+
+DeepSpeed MoE supports six parallelism configurations:
+
+| Configuration | Components | Use case |
+|--------------|------------|----------|
+| E | Expert only | Scales model size with more experts |
+| E + D | Expert + Data | Increases throughput with data parallelism |
+| E + Z | Expert + ZeRO data | Partitions non-expert parameters for larger base models |
+| E + D + M | Expert + Data + Model | Very large hidden sizes with model parallelism |
+| E + D + Z | Expert + Data + ZeRO data | Large hidden sizes with ZeRO for non-experts |
+| E + Z-Off + M | Expert + ZeRO-Offload + Model | Limited GPUs with CPU memory for non-experts |
+
+## Pyramid-Residual MoE
+
+The PR-MoE architecture from [Rajbhandari et al. 2022](https://arxiv.org/abs/2201.05596) uses a pyramid structure (increasing experts per layer) with a residual connection (combining expert output with a dense MLP):
+
+```python
+# Pyramid: different number of experts per MoE layer
+num_experts_list = [4, 8, 16]  # grows through layers
+
+moe_layers = nn.ModuleList([
+    MoE(
+        hidden_size=hidden_size,
+        expert=ExpertMLP(hidden_size),
+        num_experts=num_experts_list[i],
+        ep_size=ep_size,
+        use_residual=True,  # Residual MoE
+    )
+    for i in range(len(num_experts_list))
+])
+```
+
+With `use_residual=True`, the MoE layer adds a learned weighted combination of the expert output and a dense MLP path:
+
+```python
+# From deepspeed/moe/layer.py
+if self.use_residual:
+    output_mlp = self.mlp(hidden_states)
+    coef = self.coefficient(hidden_states)     # nn.Linear(hidden_size, 2)
+    coef = F.softmax(coef, dim=-1)
+    output = output * coef[..., 0:1] + output_mlp * coef[..., 1:]
+```
+
+## ZeRO integration
+
+To combine MoE with ZeRO, expert and non-expert parameters must be separated into different optimizer parameter groups. Expert parameters should not be ZeRO-partitioned across data parallel ranks — they are already distributed via expert parallelism.
+
+```python
+from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
+
+def create_moe_param_groups(model):
+    parameters = {
+        'params': [p for p in model.parameters()],
+        'name': 'parameters'
+    }
+    return split_params_into_different_moe_groups_for_optimizer(parameters)
+
+net = MyMoEModel()
+parameters = create_moe_param_groups(net)
+
+model_engine, optimizer, trainloader, _ = deepspeed.initialize(
+    args=args,
+    model=net,
+    model_parameters=parameters,
+    training_data=trainset,
+)
+```
+
+### ZeRO-Offload + MoE config
+
+```json
+{
+  "zero_optimization": {
+    "stage": 2,
+    "allgather_partitions": true,
+    "reduce_scatter": true,
+    "allgather_bucket_size": 50000000,
+    "reduce_bucket_size": 50000000,
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "offload_optimizer": {
+      "device": "cpu"
+    }
+  },
+  "fp16": {
+    "enabled": true,
+    "fp16_master_weights_and_grads": true
+  }
+}
+```
+
+## Random Token Selection
+
+Standard MoE gating suffers from "rich get richer" bias — experts that are selected more often get larger gradient updates, increasing the likelihood they are selected again. This leads to expert collapse.
+
+DeepSpeed's **Random Token Selection** (RTS) addresses this by randomly selecting tokens within the capacity budget rather than selecting the highest-scored tokens above the capacity threshold. RTS is enabled by default (`use_rts=True`) and requires no configuration.
+
+<Tip>
+Keep `use_rts=True` (the default) unless you have a specific reason to disable it. RTS consistently improves convergence without any additional cost.
+</Tip>
+
+## Complete training example
+
+```python
+import torch
+import torch.nn as nn
+import deepspeed
+from deepspeed.moe.layer import MoE
+from deepspeed.moe.utils import split_params_into_different_moe_groups_for_optimizer
+
+
+class MoETransformerLayer(nn.Module):
+    def __init__(self, hidden_size, num_experts, ep_size):
+        super().__init__()
+        self.attention = nn.MultiheadAttention(hidden_size, num_heads=8, batch_first=True)
+        self.norm1 = nn.LayerNorm(hidden_size)
+        self.norm2 = nn.LayerNorm(hidden_size)
+
+        # Replace the FFN with an MoE layer
+        expert_ffn = nn.Sequential(
+            nn.Linear(hidden_size, 4 * hidden_size),
+            nn.GELU(),
+            nn.Linear(4 * hidden_size, hidden_size),
+        )
+        self.moe = MoE(
+            hidden_size=hidden_size,
+            expert=expert_ffn,
+            num_experts=num_experts,
+            ep_size=ep_size,
+            k=1,
+            use_rts=True,
+        )
+
+    def forward(self, x):
+        # Attention
+        attn_out, _ = self.attention(x, x, x)
+        x = self.norm1(x + attn_out)
+
+        # MoE FFN
+        moe_out, gate_loss, _ = self.moe(x)
+        x = self.norm2(x + moe_out)
+        return x, gate_loss
+
+
+class MoEModel(nn.Module):
+    def __init__(self, hidden_size=512, num_layers=6, num_experts=8, ep_size=2):
+        super().__init__()
+        self.layers = nn.ModuleList([
+            MoETransformerLayer(hidden_size, num_experts, ep_size)
+            for _ in range(num_layers)
+        ])
+
+    def forward(self, x):
+        total_gate_loss = 0
+        for layer in self.layers:
+            x, gate_loss = layer(x)
+            total_gate_loss += gate_loss
+        return x, total_gate_loss
+
+
+# Initialize
+model = MoEModel()
+parameters = split_params_into_different_moe_groups_for_optimizer(
+    {'params': list(model.parameters()), 'name': 'parameters'}
+)
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    args=args,
+    model=model,
+    model_parameters=parameters,
+)
+
+# Training loop
+for batch in dataloader:
+    inputs, labels = batch
+    outputs, gate_loss = model_engine(inputs)
+    task_loss = criterion(outputs, labels)
+
+    # Combine task loss with gate auxiliary loss
+    total_loss = task_loss + 0.01 * gate_loss
+
+    model_engine.backward(total_loss)
+    model_engine.step()
+```
+
+## Configuration reference
+
+MoE-specific configuration options in the DeepSpeed JSON config are minimal — most settings are passed directly to the `MoE` layer constructor. The key config-level setting is for ZeRO + MoE:
+
+```json
+{
+  "train_batch_size": 64,
+  "train_micro_batch_size_per_gpu": 2,
+  "gradient_accumulation_steps": 8,
+  "fp16": {
+    "enabled": true
+  },
+  "zero_optimization": {
+    "stage": 2,
+    "reduce_scatter": true,
+    "allgather_bucket_size": 50000000,
+    "reduce_bucket_size": 50000000,
+    "overlap_comm": true,
+    "contiguous_gradients": true
+  },
+  "optimizer": {
+    "type": "Adam",
+    "params": {
+      "lr": 1e-4,
+      "betas": [0.9, 0.999],
+      "eps": 1e-8,
+      "weight_decay": 0.01
+    }
+  }
+}
+```
+
+<CardGroup cols={2}>
+  <Card title="Parallelism Strategies" icon="table-columns" href="/training/parallelism">
+    Combine expert parallelism with data, tensor, and pipeline parallelism.
+  </Card>
+  <Card title="ZeRO Optimization" icon="database" href="/training/zero-optimization">
+    Partition non-expert parameters with ZeRO alongside MoE expert parallelism.
+  </Card>
+</CardGroup>

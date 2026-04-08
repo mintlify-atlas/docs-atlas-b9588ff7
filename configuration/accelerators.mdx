@@ -1,0 +1,397 @@
+---
+title: "Hardware accelerators"
+description: "DeepSpeed's Accelerator Abstraction Interface and supported hardware: NVIDIA CUDA, AMD ROCm, Intel XPU, Intel CPU, Intel Gaudi (HPU), Huawei Ascend NPU, and more."
+keywords: ["deepspeed", "accelerator", "cuda", "rocm", "xpu", "hpu", "npu", "cpu", "hardware", "DS_ACCELERATOR"]
+---
+
+DeepSpeed's **Accelerator Abstraction Interface** lets you run models on any supported hardware without hardware-specific code. The same training script works on NVIDIA GPUs, AMD GPUs, Intel data-center GPUs, Intel CPUs, Gaudi AI accelerators, Huawei Ascend NPUs, and more.
+
+## How it works
+
+The abstraction layer is a Python base class (`DeepSpeedAccelerator`) that defines a uniform API for device management, memory, RNG, streams, and distributed communication. Each supported hardware backend implements this interface.
+
+At runtime, DeepSpeed selects an accelerator automatically by probing the environment. You can override the selection with the `DS_ACCELERATOR` environment variable or the Python API.
+
+```python
+from deepspeed.accelerator import get_accelerator
+
+# Returns the active accelerator instance
+accel = get_accelerator()
+
+# Accelerator-agnostic device operations
+print(accel.device_name())          # e.g. "cuda", "xpu", "npu"
+print(accel.device_count())
+accel.set_device(0)
+
+# Replace torch.cuda.* calls
+x = x.to(accel.device_name())
+accel.synchronize()
+```
+
+### Writing accelerator-agnostic code
+
+Replace hardware-specific calls with `get_accelerator()` equivalents:
+
+| CUDA-specific | Accelerator-agnostic |
+|---|---|
+| `torch.cuda.is_available()` | `get_accelerator().is_available()` |
+| `torch.cuda.current_device()` | `get_accelerator().current_device()` |
+| `torch.cuda.synchronize()` | `get_accelerator().synchronize()` |
+| `tensor.cuda()` | `tensor.to(get_accelerator().device_name())` |
+| `tensor.is_cuda` | `get_accelerator().on_accelerator(tensor)` |
+| `tensor.pin_memory()` | `get_accelerator().pin_memory(tensor)` |
+| `torch.distributed.init_process_group('nccl')` | `torch.distributed.init_process_group(get_accelerator().communication_backend_name())` |
+| `'cuda'` (device string) | `get_accelerator().device_name()` |
+| `'cuda:0'` (indexed device string) | `get_accelerator().device_name(0)` |
+
+## Selecting an accelerator
+
+### Automatic detection
+
+DeepSpeed probes the environment in order:
+
+1. `DS_ACCELERATOR` environment variable (if set)
+2. Installed accelerator packages (e.g., `torch_npu`, `habana_frameworks`)
+3. Available PyTorch device backends (`torch.cuda`, `torch.xpu`)
+4. Falls back to CUDA
+
+### Environment variable
+
+```bash
+# Force a specific accelerator
+export DS_ACCELERATOR=cuda    # NVIDIA CUDA
+export DS_ACCELERATOR=xpu     # Intel data-center GPU
+export DS_ACCELERATOR=npu     # Huawei Ascend NPU
+export DS_ACCELERATOR=hpu     # Intel Gaudi (HPU)
+export DS_ACCELERATOR=cpu     # Intel Architecture CPU
+export DS_ACCELERATOR=mps     # Apple Silicon MPS
+```
+
+### Python API
+
+```python
+from deepspeed.accelerator import get_accelerator, set_accelerator
+from deepspeed.accelerator.cuda_accelerator import CUDA_Accelerator
+
+# Explicit override
+set_accelerator(CUDA_Accelerator())
+
+# Read active accelerator name
+print(get_accelerator()._name)  # e.g. "cuda"
+```
+
+---
+
+## Supported accelerators
+
+<Tabs>
+
+<Tab title="NVIDIA CUDA">
+
+CUDA is the default accelerator. No special configuration is required when running on NVIDIA GPUs.
+
+**Verified hardware:**
+- NVIDIA A100, H100, H200, RTX 4090, and other Ampere/Hopper/Ada series GPUs
+
+**Requirements:**
+- PyTorch with CUDA support
+- CUDA toolkit compatible with PyTorch build
+
+```bash
+pip install torch  # includes CUDA support by default
+pip install deepspeed
+```
+
+**Verify:**
+```python
+>>> import torch
+>>> print(torch.cuda.is_available())
+True
+>>> from deepspeed.accelerator import get_accelerator
+>>> print(get_accelerator()._name)
+cuda
+```
+
+**Communication backend:** `nccl`
+
+All DeepSpeed features are supported on CUDA, including ZeRO Stage 3, NVMe offloading, FusedAdam, inference kernels, and sparse attention.
+
+</Tab>
+
+<Tab title="AMD ROCm">
+
+DeepSpeed runs on AMD GPUs via PyTorch's ROCm backend. The CUDA accelerator is used transparently since PyTorch maps `torch.cuda` APIs to ROCm on AMD hardware.
+
+**Verified hardware:**
+- AMD Instinct MI300X, MI250, MI210
+
+**Requirements:**
+- PyTorch with ROCm support (install from [pytorch.org](https://pytorch.org/get-started/locally/) with the ROCm variant)
+- ROCm toolkit
+
+```bash
+# Install PyTorch with ROCm (example for ROCm 6.2)
+pip install torch --index-url https://download.pytorch.org/whl/rocm6.2
+pip install deepspeed
+```
+
+**Communication backend:** `rccl` (exposed as `nccl` through PyTorch)
+
+<Note>
+Not all DeepSpeed CUDA extensions are available on ROCm. JIT compilation at runtime will attempt to build compatible ops using HIP. Run `ds_report` to check which ops are available.
+</Note>
+
+</Tab>
+
+<Tab title="Intel XPU">
+
+DeepSpeed XPU accelerator supports Intel discrete GPUs (Intel® Data Center GPU Max series and Intel® Arc Pro) through PyTorch's XPU backend.
+
+**Verified hardware:**
+- Intel® Data Center GPU Max 1100
+- Intel® Data Center GPU Max 1550
+- Intel® Arc Pro B60
+
+**Installation:**
+
+```bash
+# 1. PyTorch with XPU support
+pip install torch --index-url https://download.pytorch.org/whl/xpu
+
+# 2. Intel oneAPI DPC++/C++ Compiler (icpx) — must match the SYCL runtime version
+#    bundled with your PyTorch wheel. Check with:
+pip show intel-sycl-rt
+#    Then install the matching oneAPI Base Toolkit from:
+#    https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit.html
+
+# 3. DeepSpeed
+pip install deepspeed
+```
+
+**Launching:**
+```bash
+# Activate the oneAPI environment so icpx is on PATH
+source <oneAPI installed path>/setvars.sh
+
+# Then launch normally
+deepspeed my_script.py
+```
+
+**Verify:**
+```python
+>>> import torch
+>>> print(torch.xpu.is_available())
+True
+>>> from deepspeed.accelerator import get_accelerator
+>>> print(get_accelerator()._name)
+xpu
+```
+
+**Communication backend:** `ccl` (Intel oneCCL)
+
+<Warning>
+The `icpx` compiler version must match the SYCL runtime version bundled with your PyTorch wheel. A mismatch causes symbol resolution errors at op compilation time.
+</Warning>
+
+</Tab>
+
+<Tab title="Intel Gaudi (HPU)">
+
+PyTorch models can run on Intel® Gaudi® AI accelerators using DeepSpeed with the HPU backend provided by `habana_frameworks`.
+
+**Requirements:**
+- Intel Gaudi driver and firmware
+- `habana_frameworks` Python package
+
+```bash
+export DS_ACCELERATOR=hpu
+```
+
+**Verify:**
+```python
+>>> from deepspeed.accelerator import get_accelerator
+>>> print(get_accelerator()._name)
+hpu
+```
+
+**Communication backend:** `hccl`
+
+Refer to the Intel Habana documentation for full setup and DeepSpeed integration guides:
+- [Getting Started with DeepSpeed on Gaudi](https://docs.habana.ai/en/latest/PyTorch/DeepSpeed/Getting_Started_with_DeepSpeed/Getting_Started_with_DeepSpeed.html)
+- [DeepSpeed User Guide for Training](https://docs.habana.ai/en/latest/PyTorch/DeepSpeed/DeepSpeed_User_Guide/DeepSpeed_User_Guide.html)
+
+</Tab>
+
+<Tab title="Intel CPU">
+
+DeepSpeed supports CPU-only training and inference on Intel Architecture processors. This is useful when GPUs are unavailable or for certain inference workloads.
+
+**Verified processors:**
+- 4th Gen Intel® Xeon® Scalable (Sapphire Rapids)
+- 5th Gen Intel® Xeon® Scalable (Emerald Rapids)
+- 6th Gen Intel® Xeon® Scalable (Granite Rapids)
+
+**Requirements:**
+- gcc 9 or higher
+- `numactl` system package
+- PyTorch (CPU build)
+
+```bash
+# Ubuntu
+sudo apt-get install gcc numactl
+
+pip install torch  # CPU build
+pip install deepspeed
+```
+
+**Launching:**
+```bash
+# Basic launch
+deepspeed my_script.py
+
+# Bind workers to NUMA nodes for better performance
+deepspeed --bind_cores_to_rank my_script.py
+
+# Explicit worker count and core binding
+deepspeed --num_accelerators 4 --bind_cores_to_rank \
+  --bind_core_list 0-27,32-59 my_script.py
+```
+
+**Multi-node:**
+```bash
+deepspeed --hostfile=hostfile --bind_cores_to_rank \
+  --launcher impi --master_addr <master-ip> my_script.py
+```
+
+**Optional performance packages:**
+```bash
+# Intel Extension for PyTorch — improved LLM inference on CPU
+pip install intel-extension-for-pytorch
+
+# Intel oneCCL bindings — better multi-node communication
+pip install oneccl_bind_pt -f https://developer.intel.com/ipex-whl-stable-cpu
+```
+
+<Tip>
+Use `--bind_cores_to_rank` whenever running compute-intensive workloads. It assigns each worker process to a separate NUMA node, preventing CPU core contention and ensuring local memory allocation.
+</Tip>
+
+**Communication backend:** `gloo` or `ccl` (with oneCCL)
+
+</Tab>
+
+<Tab title="Huawei Ascend NPU">
+
+DeepSpeed supports Huawei Ascend NPUs via `torch_npu`. Detection is automatic starting with DeepSpeed v0.12.6.
+
+**Verified hardware:**
+- Atlas 300T A2
+
+**Installation:**
+
+```bash
+# 1. Install Ascend NPU driver and firmware (from Huawei)
+./Ascend-hdk-<soc_version>-npu-driver_x.x.x_linux-{arch}.run --full --install-for-all
+./Ascend-hdk-<soc_version>-npu-firmware_x.x.x.x.X.run --full
+
+# 2. Install CANN toolkit (from Huawei)
+./Ascend-cann-toolkit_x.x.x_linux-{arch}.run --install
+
+# 3. Install PyTorch with NPU support
+pip install torch torch_npu
+
+# 4. Install DeepSpeed
+pip install deepspeed
+```
+
+**Verify:**
+```python
+>>> import torch, torch_npu
+>>> print(torch.npu.is_available())
+True
+>>> from deepspeed.accelerator import get_accelerator
+>>> print(get_accelerator()._name)
+npu
+```
+
+Check available ops with `ds_report`:
+```
+ds_report
+```
+
+**Communication backend:** `hccl`
+
+</Tab>
+
+</Tabs>
+
+---
+
+## Feature support matrix
+
+| Feature | CUDA | ROCm | XPU | CPU | HPU (Gaudi) | NPU (Ascend) |
+|---|---|---|---|---|---|---|
+| ZeRO Stage 1/2/3 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| ZeRO-Offload (CPU) | ✓ | ✓ | ✓ | N/A | ✓ | ✓ |
+| ZeRO-Infinity (NVMe) | ✓ | ✓ | — | — | — | — |
+| FusedAdam | ✓ | ✓ | ✓ | ✓ (CPU) | — | ✓ |
+| FP16 training | ✓ | ✓ | ✓ | — | — | ✓ |
+| BF16 training | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Activation checkpointing | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Tensor parallelism (AutoTP) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Inference kernels | ✓ | partial | — | — | — | — |
+| Sparse attention | ✓ | — | — | — | — | — |
+
+<Note>
+"—" indicates the feature is not currently available or not verified on that hardware. Missing features cause JIT compilation to fail for that specific op; models not using those features can still run.
+</Note>
+
+---
+
+## Adding a custom accelerator
+
+You can implement support for new hardware by creating a DeepSpeed accelerator extension.
+
+An extension consists of three components:
+
+1. **Accelerator class** — Subclass `DeepSpeedAccelerator` and implement all abstract methods.
+2. **Op builders** — Subclass `deepspeed.ops.op_builder.builder.OpBuilder` for each custom kernel.
+3. **Op kernels** — Native (CUDA/SYCL/etc.) source files for custom ops.
+
+```python
+from deepspeed.accelerator.abstract_accelerator import DeepSpeedAccelerator
+
+class MyAccelerator(DeepSpeedAccelerator):
+    def __init__(self):
+        super().__init__()
+        self._name = "my_accelerator"
+        self._communication_backend_name = "my_backend"
+
+    def is_synchronized_device(self):
+        return False
+
+    def device_name(self, device_index=None):
+        if device_index is None:
+            return "my_device"
+        return f"my_device:{device_index}"
+
+    def device_count(self):
+        return my_hardware_lib.device_count()
+
+    # ... implement all abstract methods
+```
+
+Register the accelerator so DeepSpeed can detect it:
+
+```python
+from deepspeed.accelerator import set_accelerator
+set_accelerator(MyAccelerator())
+```
+
+Or add detection logic to `get_accelerator()` in `deepspeed/accelerator/real_accelerator.py` for automatic selection.
+
+<Tip>
+An extension does not need to implement every op builder. Missing op builders mean certain DeepSpeed features are unavailable on that accelerator, but models that don't use those features continue to work normally.
+</Tip>
+
+See [Intel Extension for DeepSpeed](https://github.com/intel/intel-extension-for-deepspeed/) as a reference implementation for a complete accelerator extension.

@@ -1,122 +1,101 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "DeepSpeed",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#040404",
+    "light": "#e8901e",
+    "dark": "#e6aa70"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/d3a82847-bf5f-4955-8746-24212facfd1b.jpg",
+  "logo": {
+    "light": "https://media.brand.dev/bfb40f55-3f85-48ab-8dfe-fa61f4cb99d0.svg",
+    "dark": "https://media.brand.dev/bfb40f55-3f85-48ab-8dfe-fa61f4cb99d0.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/deepspeedai/DeepSpeed"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/deepspeedai/DeepSpeed"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Getting Started",
             "pages": [
-              "index",
-              "quickstart",
-              "development"
+              "introduction",
+              "installation",
+              "quickstart"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Training",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "training/zero-optimization",
+              "training/parallelism",
+              "training/mixed-precision",
+              "training/pipeline-parallelism",
+              "training/mixture-of-experts"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Inference",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "inference/overview",
+              "inference/quantization",
+              "inference/tensor-parallelism"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Advanced Features",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "advanced/checkpointing",
+              "advanced/compression",
+              "advanced/autotuning",
+              "advanced/nvme-offloading",
+              "advanced/sequence-parallelism"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/config-json",
+              "configuration/optimizers",
+              "configuration/accelerators"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "API Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Core API",
             "pages": [
-              "api-reference/introduction"
+              "api/initialize",
+              "api/engine",
+              "api/zero",
+              "api/inference-engine"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "Utilities",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/communication",
+              "api/profiling",
+              "api/activation-checkpointing"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

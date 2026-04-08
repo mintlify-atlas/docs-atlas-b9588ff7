@@ -1,0 +1,366 @@
+---
+title: "NVMe Offloading"
+description: "Train models that exceed GPU and CPU memory by offloading parameters, gradients, and optimizer states to NVMe SSDs with ZeRO-Infinity and DeepNVMe."
+---
+
+NVMe offloading extends the memory hierarchy available to DeepSpeed beyond GPU VRAM and CPU DRAM all the way to NVMe solid-state storage. Combined with ZeRO-Infinity, this enables training of models with hundreds of billions of parameters on clusters that would otherwise run out of memory.
+
+## ZeRO-Infinity: The Foundation
+
+ZeRO-Infinity is the most aggressive tier of the ZeRO family. It can offload:
+
+| What | Where |
+|------|-------|
+| Optimizer states | CPU memory or NVMe |
+| Gradients | CPU memory or NVMe |
+| Model parameters | CPU memory or NVMe |
+
+This means a model that doesn't fit in all GPU VRAM combined can still be trained by paging data to NVMe during forward/backward passes.
+
+### ZeRO-Infinity Configuration
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme",
+      "pin_memory": true,
+      "buffer_count": 4,
+      "fast_init": false
+    },
+    "offload_param": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme",
+      "pin_memory": true,
+      "buffer_count": 5,
+      "buffer_size": 1073741824,
+      "max_in_cpu": 1000000000
+    },
+    "aio": {
+      "block_size": 1048576,
+      "queue_depth": 8,
+      "thread_count": 1,
+      "single_submit": false,
+      "overlap_events": true
+    },
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "sub_group_size": 1000000000,
+    "reduce_bucket_size": "auto",
+    "stage3_prefetch_bucket_size": "auto",
+    "stage3_param_persistence_threshold": "auto"
+  }
+}
+```
+
+### CPU Offloading (ZeRO-Offload)
+
+For CPU-only offloading (no NVMe required), use ZeRO stage 2 with CPU optimizer offload:
+
+```json
+{
+  "zero_optimization": {
+    "stage": 2,
+    "offload_optimizer": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "contiguous_gradients": true,
+    "overlap_comm": true
+  }
+}
+```
+
+This moves optimizer states and gradient computations to the CPU using DeepSpeed's optimized `DeepSpeedCPUAdam`, which is 5–7x faster than the standard PyTorch CPU Adam.
+
+<Tip>
+When using CPU offloading with multiple GPUs, pass `--bind_cores_to_rank` to the DeepSpeed launcher to give each rank a dedicated set of CPU cores and set `OMP_NUM_THREADS` optimally.
+
+```bash
+deepspeed --bind_cores_to_rank --num_gpus 8 train.py --deepspeed ds_config.json
+```
+</Tip>
+
+---
+
+## DeepNVMe: The I/O Engine
+
+DeepNVMe is the low-level async I/O library that powers NVMe offloading in DeepSpeed. It is built on:
+
+- **Linux `libaio`** — kernel-level async I/O for NVMe SSDs
+- **NVIDIA GPUDirect Storage (GDS)** — direct transfers between GPU memory and NVMe, bypassing CPU bounce buffers
+
+### Requirements
+
+<Steps>
+
+### Install DeepSpeed >= 0.15.0
+
+```bash
+pip install deepspeed>=0.15.0
+```
+
+### Install libaio
+
+```bash
+# Ubuntu / Debian
+sudo apt install libaio-dev
+
+# RHEL / CentOS
+sudo yum install libaio-devel
+```
+
+### Verify operator availability
+
+```bash
+ds_report
+```
+
+Check that `async_io` shows `[OKAY]`. The `gds` operator is optional (requires NVIDIA GDS installation) and only needed for GPU-direct transfers.
+
+### (Optional) Install NVIDIA GDS
+
+Follow the [NVIDIA GDS bare-metal guide](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/index.html) for direct GPU-to-NVMe transfers without CPU involvement.
+
+</Steps>
+
+---
+
+## Using DeepNVMe Handles Directly
+
+DeepNVMe exposes two handle types for direct use in custom I/O code:
+
+| Handle | Requirement | Use Case |
+|--------|-------------|----------|
+| `aio_handle` | `async_io` operator | CPU tensors or CUDA tensors via host memory |
+| `gds_handle` | `async_io` + `gds` operators | Direct GPU-to-NVMe (highest throughput) |
+
+### Creating Handles
+
+```python
+# aio_handle — works with both CPU and GPU tensors
+from deepspeed.ops.op_builder import AsyncIOBuilder
+aio_handle = AsyncIOBuilder().load().aio_handle()
+
+# gds_handle — GPU tensors only, more efficient
+from deepspeed.ops.op_builder import GDSBuilder
+gds_handle = GDSBuilder().load().gds_handle()
+```
+
+### Blocking Write (sync_pwrite)
+
+```python
+import torch
+from deepspeed.ops.op_builder import AsyncIOBuilder
+
+h = AsyncIOBuilder().load().aio_handle()
+t = torch.empty(1024**3, dtype=torch.uint8).cuda()  # 1 GB CUDA tensor
+
+# Blocking write — returns when I/O is complete
+h.sync_pwrite(t, "/local_nvme/tensor_1gb.pt")
+```
+
+### Non-Blocking Write (async_pwrite)
+
+```python
+h = AsyncIOBuilder().load().aio_handle()
+t = torch.empty(1024**3, dtype=torch.uint8).cuda()
+
+# Submit write; continue doing other work
+h.async_pwrite(t, "/local_nvme/tensor_1gb.pt")
+
+# ... other computation here ...
+
+# Wait for the I/O to complete before modifying t
+h.wait()
+```
+
+<Warning>
+Never modify the source tensor between `async_pwrite` and `h.wait()`. Doing so creates a data race that can silently corrupt the file on disk.
+</Warning>
+
+### Parallel I/O
+
+Specify `intra_op_parallelism` at handle creation to split a single I/O operation across multiple threads:
+
+```python
+# 4-way parallel write
+h = AsyncIOBuilder().load().aio_handle(intra_op_parallelism=4)
+h.async_pwrite(t, "/local_nvme/tensor_1gb.pt")
+h.wait()
+```
+
+### GDS (GPU-Direct) Write
+
+```python
+import torch
+from deepspeed.ops.op_builder import GDSBuilder
+
+h = GDSBuilder().load().gds_handle()
+t = torch.empty(1024**3, dtype=torch.uint8).cuda()
+
+# Pin the CUDA tensor for DMA access
+h.pin_device_tensor(t)
+h.async_pwrite(t, "/local_nvme/tensor_1gb.pt")
+h.wait()
+h.unpin_device_tensor(t)
+```
+
+### Pinned CPU Tensors
+
+CPU tensors must be pinned for DMA-based I/O:
+
+```python
+t = torch.empty(1024**3, dtype=torch.uint8).pin_memory()
+h = AsyncIOBuilder().load().aio_handle()
+h.async_pwrite(t, "/local_nvme/tensor_1gb.pt")
+h.wait()
+```
+
+---
+
+## DeepNVMe API Reference
+
+### General I/O (aio_handle and gds_handle)
+
+| Function | Description |
+|----------|-------------|
+| `sync_pread(tensor, path)` | Blocking read from file into tensor |
+| `async_pread(tensor, path)` | Non-blocking read from file into tensor |
+| `pread(tensor, path, async_op)` | Read with blocking or non-blocking option |
+| `sync_pwrite(tensor, path)` | Blocking write from tensor to file |
+| `async_pwrite(tensor, path)` | Non-blocking write from tensor to file |
+| `pwrite(tensor, path, async_op)` | Write with blocking or non-blocking option |
+| `wait()` | Block until all pending non-blocking operations complete |
+
+### GDS-Specific (gds_handle only)
+
+| Function | Description |
+|----------|-------------|
+| `new_pinned_device_tensor(size, dtype)` | Allocate and pin a CUDA tensor |
+| `free_pinned_device_tensor(tensor)` | Unpin and free a CUDA tensor |
+| `pin_device_tensor(tensor)` | Pin an existing CUDA tensor |
+| `unpin_device_tensor(tensor)` | Unpin a CUDA tensor |
+
+---
+
+## Performance Tuning
+
+### Automatic Tuning with ds_nvme_tune
+
+DeepSpeed provides `ds_nvme_tune` to discover the optimal `aio_handle` configuration for your NVMe device:
+
+```bash
+# Tune for GPU-to-NVMe transfers on /local_nvme
+ds_nvme_tune --nvme_dir /local_nvme --gpu
+```
+
+Example output:
+
+```
+Best performance (GB/sec): read = 3.69, write = 3.18
+{
+  "aio": {
+    "single_submit": "false",
+    "overlap_events": "true",
+    "intra_op_parallelism": 8,
+    "queue_depth": 32,
+    "block_size": 1048576
+  }
+}
+```
+
+Copy the `aio` block directly into your `zero_optimization` config.
+
+### Manual Handle Creation
+
+```python
+from deepspeed.ops.op_builder import AsyncIOBuilder
+
+# Using parameters from ds_nvme_tune output
+h = AsyncIOBuilder().load().aio_handle(
+    block_size=1048576,
+    queue_depth=32,
+    single_submit=False,
+    overlap_events=True,
+    intra_op_parallelism=8,
+)
+```
+
+### Handle Parameters
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `block_size` | `1048576` | I/O block size in bytes (1 MB) |
+| `queue_depth` | `128` | Number of simultaneous I/O requests in flight |
+| `single_submit` | `False` | Submit one request at a time (vs. batch) |
+| `overlap_events` | `False` | Allow events to overlap with I/O |
+| `intra_op_parallelism` | `1` | Number of parallel I/O threads per operation |
+
+---
+
+## aio Block in ds_config.json
+
+The `aio` sub-block inside `zero_optimization` configures the underlying DeepNVMe engine used by ZeRO-Infinity:
+
+```json
+{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme"
+    },
+    "offload_param": {
+      "device": "nvme",
+      "nvme_path": "/local_nvme"
+    },
+    "aio": {
+      "block_size": 1048576,
+      "queue_depth": 8,
+      "thread_count": 1,
+      "single_submit": false,
+      "overlap_events": true
+    }
+  }
+}
+```
+
+<Tip>
+Run `ds_nvme_tune` on your specific NVMe device to find the best `block_size`, `queue_depth`, and `intra_op_parallelism` values. Hardware varies significantly — a configuration optimal on one machine may perform poorly on another.
+</Tip>
+
+---
+
+## Hardware Requirements
+
+<Accordion title="Minimum hardware for ZeRO-Infinity NVMe offloading">
+
+- **NVMe SSD** (not SATA SSD): NVMe provides the sequential bandwidth and low latency required. SATA SSDs are too slow for practical use.
+- **Direct PCIe attachment**: The NVMe drive should be directly attached via PCIe, not behind a SAS/SATA HBA.
+- **Linux kernel >= 4.3**: Required for `libaio` async I/O support.
+- **Recommended**: NVMe drives with >3 GB/s sequential read/write. For GPU-direct storage, NVIDIA GDS-compatible HBA and CUDA >= 11.4.
+
+</Accordion>
+
+<Accordion title="When should I use NVMe offloading vs. CPU offloading?">
+
+Use **CPU offloading** (ZeRO-Offload) when:
+- Your model fits in aggregate GPU VRAM + CPU DRAM
+- You want simpler setup with no NVMe hardware requirement
+- You need to train 10–50B parameter models on a single GPU
+
+Use **NVMe offloading** (ZeRO-Infinity) when:
+- CPU DRAM is also insufficient for optimizer states or parameters
+- You are training models with 100B+ parameters
+- You have fast NVMe SSDs (>2 GB/s) directly attached to compute nodes
+
+</Accordion>
+
+<Accordion title="How fast is NVMe offloading in practice?">
+
+On a Lambda workstation with two NVIDIA A6000 48GB GPUs and a PNY CS3040 2TB NVMe SSD (5.6/4.3 GB/s rated), `ds_nvme_tune` achieved **3.69 GB/s read** and **3.18 GB/s write** for GPU-to-NVMe transfers using an optimally configured `aio_handle`. Real training throughput depends on computation-to-I/O ratio, which improves with larger models.
+
+</Accordion>

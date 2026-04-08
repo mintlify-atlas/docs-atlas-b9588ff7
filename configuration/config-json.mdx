@@ -1,0 +1,861 @@
+---
+title: "Configuration JSON reference"
+description: "Complete reference for the DeepSpeed configuration file (ds_config.json). Covers all top-level parameters, precision modes, ZeRO optimization stages, and advanced settings."
+keywords: ["deepspeed", "config", "ds_config", "configuration", "json", "zero", "fp16", "bf16"]
+---
+
+The DeepSpeed configuration file (commonly named `ds_config.json` or `deepspeed_config.json`) controls every aspect of training: batch sizes, mixed precision, optimizer settings, ZeRO memory optimizations, and more. You pass this file to `deepspeed.initialize()` or the `deepspeed` launcher.
+
+```python
+import deepspeed
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    model_parameters=params,
+    config="ds_config.json"
+)
+```
+
+<Note>
+You only need to specify two of the three batch-size parameters (`train_batch_size`, `train_micro_batch_size_per_gpu`, `gradient_accumulation_steps`). DeepSpeed infers the third automatically.
+</Note>
+
+## Complete example
+
+<CodeGroup>
+
+```json ds_config.json (ZeRO-2 + FP16)
+{
+  "train_batch_size": 256,
+  "train_micro_batch_size_per_gpu": 8,
+  "gradient_accumulation_steps": 4,
+  "gradient_clipping": 1.0,
+  "steps_per_print": 100,
+  "wall_clock_breakdown": false,
+
+  "fp16": {
+    "enabled": true,
+    "loss_scale": 0,
+    "initial_scale_power": 16,
+    "loss_scale_window": 1000,
+    "hysteresis": 2,
+    "min_loss_scale": 1
+  },
+
+  "optimizer": {
+    "type": "AdamW",
+    "params": {
+      "lr": 3e-4,
+      "betas": [0.9, 0.999],
+      "eps": 1e-8,
+      "weight_decay": 0.01
+    }
+  },
+
+  "scheduler": {
+    "type": "WarmupDecayLR",
+    "params": {
+      "warmup_min_lr": 0,
+      "warmup_max_lr": 3e-4,
+      "warmup_num_steps": 1000,
+      "total_num_steps": 100000
+    }
+  },
+
+  "zero_optimization": {
+    "stage": 2,
+    "allgather_partitions": true,
+    "allgather_bucket_size": 5e8,
+    "overlap_comm": true,
+    "reduce_scatter": true,
+    "reduce_bucket_size": 5e8,
+    "contiguous_gradients": true
+  }
+}
+```
+
+```json ds_config.json (ZeRO-3 + BF16 + offload)
+{
+  "train_batch_size": 64,
+  "train_micro_batch_size_per_gpu": 2,
+  "gradient_accumulation_steps": 8,
+  "gradient_clipping": 1.0,
+
+  "bf16": {
+    "enabled": true
+  },
+
+  "optimizer": {
+    "type": "AdamW",
+    "params": {
+      "lr": 1e-4,
+      "weight_decay": 0.01
+    }
+  },
+
+  "zero_optimization": {
+    "stage": 3,
+    "overlap_comm": true,
+    "contiguous_gradients": true,
+    "stage3_max_live_parameters": 1e9,
+    "stage3_max_reuse_distance": 1e9,
+    "stage3_prefetch_bucket_size": 5e8,
+    "stage3_param_persistence_threshold": 1e6,
+    "stage3_gather_16bit_weights_on_model_save": true,
+    "offload_optimizer": {
+      "device": "cpu",
+      "pin_memory": true
+    },
+    "offload_param": {
+      "device": "cpu",
+      "pin_memory": true
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+---
+
+## Parameters
+
+<AccordionGroup>
+
+<Accordion title="Batch size">
+
+These three parameters are mutually constrained:
+
+> `train_batch_size` = `train_micro_batch_size_per_gpu` × `gradient_accumulation_steps` × *number of GPUs*
+
+<ParamField body="train_batch_size" type="integer">
+  The effective (global) training batch size — the total number of samples that produces one model update. Can be omitted when both `train_micro_batch_size_per_gpu` and `gradient_accumulation_steps` are provided.
+</ParamField>
+
+<ParamField body="train_micro_batch_size_per_gpu" type="integer" default="train_batch_size">
+  Batch size processed by one GPU in one forward/backward pass (before gradient accumulation). Can be omitted when both `train_batch_size` and `gradient_accumulation_steps` are provided.
+</ParamField>
+
+<ParamField body="gradient_accumulation_steps" type="integer" default="1">
+  Number of micro-steps before averaging and applying gradients. Higher values reduce inter-GPU communication frequency and allow larger effective batch sizes at the cost of more memory per step.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="fp16 — mixed-precision (FP16) training">
+
+<Warning>
+`fp16` cannot be combined with `amp` or `bf16` mode.
+</Warning>
+
+```json
+"fp16": {
+  "enabled": true,
+  "auto_cast": false,
+  "loss_scale": 0,
+  "initial_scale_power": 16,
+  "loss_scale_window": 1000,
+  "hysteresis": 2,
+  "consecutive_hysteresis": false,
+  "min_loss_scale": 1,
+  "fp16_master_weights_and_grads": false
+}
+```
+
+<ParamField body="fp16.enabled" type="boolean" default="false">
+  Enable FP16 mixed-precision training. Uses dynamic loss scaling by default.
+</ParamField>
+
+<ParamField body="fp16.auto_cast" type="boolean" default="false">
+  Automatically cast inputs to FP16.
+</ParamField>
+
+<ParamField body="fp16.loss_scale" type="float" default="0.0">
+  Loss scale value. `0` enables dynamic loss scaling; any positive value uses static fixed scaling.
+</ParamField>
+
+<ParamField body="fp16.initial_scale_power" type="integer" default="16">
+  Initial dynamic loss scale expressed as a power of 2. The actual scale starts at 2^`initial_scale_power`.
+</ParamField>
+
+<ParamField body="fp16.loss_scale_window" type="integer" default="1000">
+  Number of steps over which to raise or lower the dynamic loss scale.
+</ParamField>
+
+<ParamField body="fp16.hysteresis" type="integer" default="2">
+  Delay (in consecutive overflow events) before reducing the loss scale.
+</ParamField>
+
+<ParamField body="fp16.consecutive_hysteresis" type="boolean" default="false">
+  When `true`, refill the hysteresis counter upon any non-overflow iteration.
+</ParamField>
+
+<ParamField body="fp16.min_loss_scale" type="integer" default="1">
+  Minimum value the dynamic loss scale may reach.
+</ParamField>
+
+<ParamField body="fp16.fp16_master_weights_and_grads" type="boolean" default="false">
+  Keep master weights and gradients in FP16 instead of FP32. Requires ZeRO Stage 2 or 3 with `offload_optimizer` and `DeepSpeedCPUAdam` so optimizer states remain in FP32 on CPU.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="bf16 — BFloat16 training">
+
+<Warning>
+`bf16` cannot be combined with `amp` or `fp16` mode. BFloat16 requires hardware support (e.g., NVIDIA A100/H100, AMD MI300X, Intel Gaudi).
+</Warning>
+
+<Note>
+BFloat16 does not require loss scaling, simplifying training configuration compared to FP16.
+</Note>
+
+```json
+"bf16": {
+  "enabled": true,
+  "bf16_master_weights_and_grads": false,
+  "bf16_optimizer_states": false
+}
+```
+
+<ParamField body="bf16.enabled" type="boolean" default="false">
+  Enable BFloat16 training.
+</ParamField>
+
+<ParamField body="bf16.bf16_master_weights_and_grads" type="boolean" default="false">
+  Keep ZeRO master parameters and gradients in BF16 instead of FP32. Supported with ZeRO Stages 1, 2, and 3. Requires `offload_optimizer` with `DeepSpeedCPUAdam` unless `bf16_optimizer_states` is also enabled.
+</ParamField>
+
+<ParamField body="bf16.bf16_optimizer_states" type="boolean" default="false">
+  Keep optimizer states in BF16 as well. Requires `bf16_master_weights_and_grads=true`. Removes the CPU-offload requirement since optimizer states are no longer kept in FP32.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="amp — NVIDIA Apex automatic mixed precision">
+
+<Warning>
+`amp` is not compatible with `fp16`, `bf16`, or ZeRO optimization.
+</Warning>
+
+```json
+"amp": {
+  "enabled": true,
+  "opt_level": "O1"
+}
+```
+
+<ParamField body="amp.enabled" type="boolean" default="false">
+  Enable NVIDIA Apex AMP training.
+</ParamField>
+
+<ParamField body="amp.*" type="various">
+  All parameters other than `enabled` are forwarded directly to `apex.amp.initialize()`. See the [Apex AMP documentation](https://nvidia.github.io/apex/amp.html#apex.amp.initialize) for the full parameter list.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="torch_autocast — PyTorch native autocast">
+
+```json
+"torch_autocast": {
+  "enabled": true,
+  "dtype": "bfloat16",
+  "lower_precision_safe_modules": [
+    "torch.nn.Linear",
+    "torch.nn.Conv2d"
+  ]
+}
+```
+
+<ParamField body="torch_autocast.enabled" type="boolean" default="false">
+  Enable `torch.autocast` without manually wrapping forward passes.
+</ParamField>
+
+<ParamField body="torch_autocast.dtype" type="string" default="bfloat16">
+  Lower-precision dtype to use: `"bfloat16"` or `"float16"`. Also controls the communication dtype for `lower_precision_safe_modules`.
+</ParamField>
+
+<ParamField body="torch_autocast.lower_precision_safe_modules" type="string[]" default='["torch.nn.Linear", "torch.nn.Conv1d", "torch.nn.Conv2d", "torch.nn.Conv3d"]'>
+  Module types for which lower-precision all-reduce and all-gather communication is used.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="optimizer">
+
+DeepSpeed natively supports `Adam`, `AdamW`, `OneBitAdam`, `ZeroOneAdam`, `Lamb`, `OneBitLamb`, and `Muon`. All other optimizer names are imported from `torch.optim`.
+
+```json
+"optimizer": {
+  "type": "AdamW",
+  "params": {
+    "lr": 3e-4,
+    "betas": [0.9, 0.999],
+    "eps": 1e-8,
+    "weight_decay": 0.01
+  }
+}
+```
+
+<ParamField body="optimizer.type" type="string">
+  Optimizer class name. See [Optimizers](/configuration/optimizers) for built-in options and their parameters.
+</ParamField>
+
+<ParamField body="optimizer.params" type="object">
+  Dictionary of keyword arguments passed to the optimizer constructor. Parameter names must match the constructor signature.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="scheduler">
+
+DeepSpeed calls `scheduler.step()` at every training step when `model_engine.step()` is executed.
+
+```json
+"scheduler": {
+  "type": "WarmupDecayLR",
+  "params": {
+    "warmup_min_lr": 0,
+    "warmup_max_lr": 3e-4,
+    "warmup_num_steps": 1000,
+    "total_num_steps": 100000
+  }
+}
+```
+
+<ParamField body="scheduler.type" type="string">
+  Scheduler class name. Built-in options: `WarmupLR`, `WarmupDecayLR`, `OneCycle`, `LRRangeTest`. See [Optimizers](/configuration/optimizers) for scheduler details.
+</ParamField>
+
+<ParamField body="scheduler.params" type="object">
+  Dictionary of keyword arguments forwarded to the scheduler constructor.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="zero_optimization — ZeRO memory optimization">
+
+ZeRO (Zero Redundancy Optimizer) partitions optimizer states, gradients, and parameters across GPUs to dramatically reduce per-GPU memory usage.
+
+```json
+"zero_optimization": {
+  "stage": 2,
+  "allgather_partitions": true,
+  "allgather_bucket_size": 5e8,
+  "overlap_comm": true,
+  "reduce_scatter": true,
+  "reduce_bucket_size": 5e8,
+  "contiguous_gradients": true,
+  "round_robin_gradients": false
+}
+```
+
+<ParamField body="zero_optimization.stage" type="integer" default="0">
+  ZeRO stage to use:
+  - `0` — disabled
+  - `1` — optimizer state partitioning
+  - `2` — optimizer state + gradient partitioning
+  - `3` — optimizer state + gradient + parameter partitioning (maximum memory savings)
+</ParamField>
+
+<ParamField body="zero_optimization.allgather_partitions" type="boolean" default="true">
+  Use `allgather` collective (instead of a series of broadcasts) to gather updated parameters from all GPUs at the end of each step.
+</ParamField>
+
+<ParamField body="zero_optimization.allgather_bucket_size" type="integer" default="500000000">
+  Number of elements gathered at a time. Smaller values reduce peak memory during allgather at the cost of more communication calls.
+</ParamField>
+
+<ParamField body="zero_optimization.overlap_comm" type="boolean" default="false">
+  Attempt to overlap gradient reduction with backward computation to hide communication latency.
+</ParamField>
+
+<ParamField body="zero_optimization.reduce_scatter" type="boolean" default="true">
+  Use reduce-scatter instead of allreduce to average gradients.
+</ParamField>
+
+<ParamField body="zero_optimization.reduce_bucket_size" type="integer" default="500000000">
+  Number of elements reduced at a time.
+</ParamField>
+
+<ParamField body="zero_optimization.contiguous_gradients" type="boolean" default="true">
+  Copy gradients to a contiguous buffer as they are produced. Avoids memory fragmentation during the backward pass.
+</ParamField>
+
+<ParamField body="zero_optimization.round_robin_gradients" type="boolean" default="false">
+  Stage 1 and 2 optimization for CPU offloading. Parallelizes gradient copying to CPU memory across ranks by fine-grained gradient partitioning. Benefit grows with gradient accumulation steps and GPU count.
+</ParamField>
+
+<ParamField body="zero_optimization.grad_hooks" type="boolean" default="true">
+  For Stage 1, use backward hooks to reduce gradients during the backward pass rather than waiting until the end.
+</ParamField>
+
+<ParamField body="zero_optimization.load_from_fp32_weights" type="boolean" default="true">
+  Initialize FP32 master weights from FP32 checkpoint copies (no precision loss) instead of from FP16 copies.
+</ParamField>
+
+<ParamField body="zero_optimization.ignore_unused_parameters" type="boolean" default="true">
+  When `true`, unused parameters do not terminate training with an error (useful for dynamic networks). Stage 2 only.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="zero_optimization — Stage 3 parameters">
+
+Stage 3 partitions model parameters across GPUs in addition to optimizer states and gradients.
+
+<Note>
+These parameters are only relevant when `stage` is set to `3`.
+</Note>
+
+```json
+"zero_optimization": {
+  "stage": 3,
+  "stage3_max_live_parameters": 1e9,
+  "stage3_max_reuse_distance": 1e9,
+  "stage3_prefetch_bucket_size": 5e8,
+  "stage3_param_persistence_threshold": 1e6,
+  "stage3_gather_16bit_weights_on_model_save": true,
+  "stage3_module_granularity_threshold": 0,
+  "sub_group_size": 1e12,
+  "elastic_checkpoint": false
+}
+```
+
+<ParamField body="zero_optimization.stage3_max_live_parameters" type="integer" default="1000000000">
+  Maximum number of parameters resident per GPU before releasing. Smaller values use less memory but increase communication.
+</ParamField>
+
+<ParamField body="zero_optimization.stage3_max_reuse_distance" type="integer" default="1000000000">
+  Do not release a parameter if it will be reused within this many parameters. Smaller values use less memory but increase communication.
+</ParamField>
+
+<ParamField body="zero_optimization.stage3_prefetch_bucket_size" type="integer" default="500000000">
+  Size of the fixed buffer for prefetching parameters. Smaller values use less memory but may increase stalls from communication.
+</ParamField>
+
+<ParamField body="zero_optimization.stage3_param_persistence_threshold" type="integer" default="100000">
+  Parameters smaller than this threshold are not partitioned. Smaller values save memory but can increase communication latency for small tensors.
+</ParamField>
+
+<ParamField body="zero_optimization.stage3_gather_16bit_weights_on_model_save" type="boolean" default="false">
+  Consolidate partitioned weights before saving the model via `save_16bit_model()`. Required when saving FP16/BF16 model weights with Stage 3.
+</ParamField>
+
+<ParamField body="zero_optimization.stage3_module_granularity_threshold" type="integer" default="0">
+  Modules with parameter density (parameter count / (1 + descendant count)) below this threshold are treated as indivisible units during parameter fetching, reducing hook overhead.
+</ParamField>
+
+<ParamField body="zero_optimization.sub_group_size" type="integer" default="1000000000000">
+  Partition optimizer state into sub-groups of this size. Useful for limiting optimizer step memory when using NVMe offloading.
+</ParamField>
+
+<ParamField body="zero_optimization.elastic_checkpoint" type="boolean" default="false">
+  Enable checkpoint loading with a different number of GPUs than the checkpoint was saved with.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="zero_optimization — ZeRO++ parameters">
+
+ZeRO++ extends ZeRO with hierarchical partitioning and quantized communication for improved scalability on large clusters.
+
+<ParamField body="zero_optimization.zero_hpz_partition_size" type="integer" default="1">
+  Number of ranks in the hierarchical partitioning ZeRO (hpZ) secondary tensor group. Set `1` to disable hpZ. Ideal value is the number of GPUs per node.
+</ParamField>
+
+<ParamField body="zero_optimization.zero_quantized_weights" type="boolean" default="false">
+  Enable communication-efficient quantized weight all-gather (ZeRO++ qwZ).
+</ParamField>
+
+<ParamField body="zero_optimization.zero_quantized_gradients" type="boolean" default="false">
+  Enable communication-efficient quantized gradient reduce-scatter (ZeRO++ qgZ).
+</ParamField>
+
+<ParamField body="zero_optimization.log_trace_cache_warnings" type="boolean" default="false">
+  Log warnings from the trace cache optimization of parameter sharding, such as cache invalidation events.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="offload_optimizer — optimizer offloading">
+
+CPU offloading is available with ZeRO Stage 1, 2, and 3. NVMe offloading is available only with Stage 3.
+
+<Warning>
+If `device` is not specified or not supported, an assertion will be triggered at runtime.
+</Warning>
+
+```json
+"offload_optimizer": {
+  "device": "cpu",
+  "nvme_path": "/local_nvme",
+  "pin_memory": true,
+  "ratio": 1.0,
+  "buffer_count": 4,
+  "fast_init": false
+}
+```
+
+<ParamField body="offload_optimizer.device" type="string" default="cpu">
+  Device to offload optimizer state to. Options: `"cpu"` or `"nvme"`. Optimizer computation is always offloaded to CPU regardless of this setting.
+</ParamField>
+
+<ParamField body="offload_optimizer.nvme_path" type="string" default="/local_nvme">
+  Filesystem path to the NVMe device used for optimizer state offloading.
+</ParamField>
+
+<ParamField body="offload_optimizer.pin_memory" type="boolean" default="false">
+  Use page-locked (pinned) CPU memory. Improves throughput at the cost of additional memory overhead.
+</ParamField>
+
+<ParamField body="offload_optimizer.ratio" type="float" default="1.0">
+  Fraction of parameters whose optimizer step runs on CPU. Values less than 1.0 split the optimizer step between CPU and GPU.
+</ParamField>
+
+<ParamField body="offload_optimizer.buffer_count" type="integer" default="4">
+  Number of buffers in the pool for optimizer state offloading to NVMe. Should be at least the number of states maintained per parameter (Adam has 4: parameter, gradient, momentum, variance).
+</ParamField>
+
+<ParamField body="offload_optimizer.fast_init" type="boolean" default="false">
+  Enable fast optimizer initialization when offloading to NVMe.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="offload_param — parameter offloading">
+
+Parameter offloading is available only with ZeRO Stage 3.
+
+```json
+"offload_param": {
+  "device": "cpu",
+  "nvme_path": "/local_nvme",
+  "pin_memory": true,
+  "buffer_count": 5,
+  "buffer_size": 1e8,
+  "max_in_cpu": 1e9
+}
+```
+
+<ParamField body="offload_param.device" type="string" default="cpu">
+  Device to offload model parameters to. Options: `"cpu"` or `"nvme"`.
+</ParamField>
+
+<ParamField body="offload_param.nvme_path" type="string" default="/local_nvme">
+  Filesystem path to the NVMe device used for parameter offloading.
+</ParamField>
+
+<ParamField body="offload_param.pin_memory" type="boolean" default="false">
+  Use page-locked (pinned) CPU memory.
+</ParamField>
+
+<ParamField body="offload_param.buffer_count" type="integer" default="5">
+  Number of buffers in the pool for parameter offloading to NVMe.
+</ParamField>
+
+<ParamField body="offload_param.buffer_size" type="integer" default="100000000">
+  Size in bytes of each buffer in the NVMe parameter offloading pool.
+</ParamField>
+
+<ParamField body="offload_param.max_in_cpu" type="integer" default="1000000000">
+  Maximum number of parameter elements to keep in CPU memory when NVMe offloading is active.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="aio — asynchronous I/O for NVMe offloading">
+
+Configure the Linux native async I/O (libaio) module used when offloading parameters or optimizer states to NVMe.
+
+```json
+"aio": {
+  "block_size": 1048576,
+  "queue_depth": 8,
+  "thread_count": 1,
+  "single_submit": false,
+  "overlap_events": true
+}
+```
+
+<ParamField body="aio.block_size" type="integer" default="1048576">
+  I/O block size in bytes.
+</ParamField>
+
+<ParamField body="aio.queue_depth" type="integer" default="8">
+  I/O queue depth.
+</ParamField>
+
+<ParamField body="aio.thread_count" type="integer" default="1">
+  Intra-request parallelism for each read/write submitted by a user thread.
+</ParamField>
+
+<ParamField body="aio.single_submit" type="boolean" default="false">
+  Submit I/O requests as individual operations rather than as a block.
+</ParamField>
+
+<ParamField body="aio.overlap_events" type="boolean" default="true">
+  Submit I/O requests in an overlapped fashion without waiting for earlier requests to complete.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="gradient_clipping, steps_per_print, wall_clock_breakdown">
+
+<ParamField body="gradient_clipping" type="float" default="1.0">
+  Enable gradient clipping with the given maximum gradient norm. Set to `0` to disable.
+</ParamField>
+
+<ParamField body="steps_per_print" type="integer" default="10">
+  Print a progress report every N training steps. The report includes step count, skipped optimizer updates, current learning rate, and current loss scale.
+</ParamField>
+
+<ParamField body="wall_clock_breakdown" type="boolean" default="false">
+  Enable detailed timing of forward, backward, and optimizer update phases.
+</ParamField>
+
+<ParamField body="dump_state" type="boolean" default="false">
+  Print the full DeepSpeed engine state after initialization.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="communication options">
+
+<ParamField body="communication_data_type" type="string" default="null">
+  Data type for gradient communication during allreduce. When `null`, determined automatically by the active precision regime.
+</ParamField>
+
+<ParamField body="prescale_gradients" type="boolean" default="false">
+  Scale gradients before allreduce.
+</ParamField>
+
+<ParamField body="gradient_predivide_factor" type="float" default="1.0">
+  Pre-divide gradients by this factor before allreduce. Can improve FP16 stability when scaling to large GPU counts.
+</ParamField>
+
+<ParamField body="sparse_gradients" type="boolean" default="false">
+  Enable sparse compression of `torch.nn.Embedding` gradients. Essentially deprecated; not compatible with `torch.sparse` features.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="tensor_parallel — AutoTP">
+
+AutoTP enables hybrid tensor parallelism + ZeRO for inference and training. Supports ZeRO Stages 0, 1, and 2 (Stage 3 is not supported).
+
+<Note>
+When a HuggingFace model provides a built-in `tp_plan` (via `model.config.base_model_tp_plan`), DeepSpeed detects and uses it automatically — only `autotp_size` is required in that case.
+</Note>
+
+```json
+"tensor_parallel": {
+  "autotp_size": 4,
+  "preset_model": "llama",
+  "tp_overlap_comm": false,
+  "partition_config": {
+    "use_default_specs": false,
+    "layer_specs": [
+      {
+        "patterns": [".*\\.o_proj\\.weight$"],
+        "partition_type": "row"
+      }
+    ]
+  }
+}
+```
+
+<ParamField body="tensor_parallel.autotp_size" type="integer" default="0">
+  Tensor-parallel degree. Set to `0` to disable AutoTP.
+</ParamField>
+
+<ParamField body="tensor_parallel.preset_model" type="string" default="null">
+  Use a built-in model partitioning preset. Supported values: `llama`, `bloom`, `chatglm`, `mixtral`, `deepseek_v2`, `qwen2`, `phi3`.
+</ParamField>
+
+<ParamField body="tensor_parallel.tp_overlap_comm" type="boolean" default="false">
+  Overlap tensor-parallel allreduce communication with computation (training only).
+</ParamField>
+
+</Accordion>
+
+<Accordion title="activation_checkpointing">
+
+Activation checkpointing trades compute for memory by recomputing activations during the backward pass.
+
+```json
+"activation_checkpointing": {
+  "partition_activations": false,
+  "cpu_checkpointing": false,
+  "contiguous_memory_optimization": false,
+  "number_checkpoints": null,
+  "synchronize_checkpoint_boundary": false,
+  "profile": false
+}
+```
+
+<ParamField body="activation_checkpointing.partition_activations" type="boolean" default="false">
+  Partition activations across GPUs when using model parallelism.
+</ParamField>
+
+<ParamField body="activation_checkpointing.cpu_checkpointing" type="boolean" default="false">
+  Offload partitioned activations to CPU. Requires `partition_activations: true`.
+</ParamField>
+
+<ParamField body="activation_checkpointing.contiguous_memory_optimization" type="boolean" default="false">
+  Copy partitioned activations to a contiguous buffer to reduce memory fragmentation.
+</ParamField>
+
+<ParamField body="activation_checkpointing.number_checkpoints" type="integer" default="null">
+  Total number of checkpoints; required to pre-allocate the contiguous memory buffer.
+</ParamField>
+
+<ParamField body="activation_checkpointing.synchronize_checkpoint_boundary" type="boolean" default="false">
+  Insert a device synchronize at each checkpoint boundary.
+</ParamField>
+
+<ParamField body="activation_checkpointing.profile" type="boolean" default="false">
+  Log forward and backward time for each checkpoint function.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="flops_profiler">
+
+The flops profiler measures the floating-point operations and throughput of the model.
+
+```json
+"flops_profiler": {
+  "enabled": false,
+  "profile_step": 1,
+  "module_depth": -1,
+  "top_modules": 1,
+  "detailed": true,
+  "output_file": null
+}
+```
+
+<ParamField body="flops_profiler.enabled" type="boolean" default="false">
+  Enable the flops profiler. Also enables `wall_clock_breakdown`.
+</ParamField>
+
+<ParamField body="flops_profiler.profile_step" type="integer" default="1">
+  Global training step at which to collect the profile.
+</ParamField>
+
+<ParamField body="flops_profiler.module_depth" type="integer" default="-1">
+  Depth of the model at which to print aggregated module information. `-1` prints all levels.
+</ParamField>
+
+<ParamField body="flops_profiler.top_modules" type="integer" default="1">
+  Limit aggregated profile output to the top N modules.
+</ParamField>
+
+<ParamField body="flops_profiler.detailed" type="boolean" default="true">
+  Print the detailed per-module profile.
+</ParamField>
+
+<ParamField body="flops_profiler.output_file" type="string" default="null">
+  Path to write profiler output. Prints to stdout when `null`.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="autotuning">
+
+The autotuner automatically searches for efficient ZeRO stage and micro-batch size configurations.
+
+```json
+"autotuning": {
+  "enabled": false,
+  "results_dir": "autotuning_results",
+  "exps_dir": "autotuning_exps",
+  "overwrite": false,
+  "metric": "throughput",
+  "start_profile_step": 3,
+  "end_profile_step": 5,
+  "fast": true,
+  "max_train_batch_size": null,
+  "mp_size": 1,
+  "num_tuning_micro_batch_sizes": 3,
+  "tuner_type": "model_based",
+  "tuner_early_stopping": 5,
+  "tuner_num_trials": 50
+}
+```
+
+<ParamField body="autotuning.enabled" type="boolean" default="false">
+  Enable the autotuner.
+</ParamField>
+
+<ParamField body="autotuning.metric" type="string" default="throughput">
+  Performance metric for ranking experiments: `"throughput"` (samples/sec), `"latency"` (step time), or `"FLOPS"` (FLOP/s per GPU).
+</ParamField>
+
+<ParamField body="autotuning.fast" type="boolean" default="true">
+  Fast mode tunes only ZeRO stage and micro-batch size.
+</ParamField>
+
+<ParamField body="autotuning.tuner_num_trials" type="integer" default="50">
+  Maximum number of experiments to explore within a ZeRO stage.
+</ParamField>
+
+<ParamField body="autotuning.tuner_early_stopping" type="integer" default="5">
+  Stop exploring a ZeRO stage after this many experiments without improvement.
+</ParamField>
+
+</Accordion>
+
+<Accordion title="monitoring — TensorBoard, WandB, Comet, CSV">
+
+DeepSpeed can log training metrics to TensorBoard, Weights & Biases, Comet, or CSV files.
+
+<CodeGroup>
+
+```json TensorBoard
+"tensorboard": {
+  "enabled": true,
+  "output_path": "output/ds_logs/",
+  "job_name": "train_bert"
+}
+```
+
+```json Weights & Biases
+"wandb": {
+  "enabled": true,
+  "group": "my_group",
+  "team": "my_team",
+  "project": "my_project"
+}
+```
+
+```json Comet
+"comet": {
+  "enabled": true,
+  "workspace": "my_workspace",
+  "project": "my_project",
+  "experiment_name": "llama-fine-tuning",
+  "online": true
+}
+```
+
+```json CSV
+"csv_monitor": {
+  "enabled": true,
+  "output_path": "output/ds_logs/",
+  "job_name": "train_bert"
+}
+```
+
+</CodeGroup>
+
+<Note>
+TensorBoard logging requires the `tensorboard` package. WandB requires `wandb`. Comet requires `comet_ml`.
+</Note>
+
+Metrics logged automatically by DeepSpeed include `Train/Samples/train_loss`, `Train/Samples/lr`, `Train/Samples/loss_scale` (when FP16 is enabled), and timing metrics when `wall_clock_breakdown` or `flops_profiler` is active.
+
+</Accordion>
+
+</AccordionGroup>

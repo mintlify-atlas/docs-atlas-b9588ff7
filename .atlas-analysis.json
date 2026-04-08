@@ -1,0 +1,110 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "DeepSpeed",
+  "projectDescription": "A deep learning optimization library that makes distributed training and inference of large-scale models easy, efficient, and effective on GPU clusters.",
+  "theme": "aspen",
+  "primaryColor": "#040404",
+  "lightColor": "#e8901e",
+  "darkColor": "#e6aa70",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Getting Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Training",
+            "pages": [
+              "training/zero-optimization",
+              "training/parallelism",
+              "training/mixed-precision",
+              "training/pipeline-parallelism",
+              "training/mixture-of-experts"
+            ]
+          },
+          {
+            "group": "Inference",
+            "pages": [
+              "inference/overview",
+              "inference/quantization",
+              "inference/tensor-parallelism"
+            ]
+          },
+          {
+            "group": "Advanced Features",
+            "pages": [
+              "advanced/checkpointing",
+              "advanced/compression",
+              "advanced/autotuning",
+              "advanced/nvme-offloading",
+              "advanced/sequence-parallelism"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/config-json",
+              "configuration/optimizers",
+              "configuration/accelerators"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core API",
+            "pages": [
+              "api/initialize",
+              "api/engine",
+              "api/zero",
+              "api/inference-engine"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/communication",
+              "api/profiling",
+              "api/activation-checkpointing"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "ZeRO (Zero Redundancy Optimizer) — memory optimization for trillion-parameter model training",
+    "3D Parallelism — data, tensor, and pipeline parallelism combined",
+    "DeepSpeed Inference — optimized transformer inference at scale",
+    "ZeRO-Offload/ZeRO-Infinity — CPU/NVMe offloading for massive models",
+    "Mixture-of-Experts (MoE) — efficient sparse model training and inference",
+    "Model Compression — quantization, pruning, and knowledge distillation",
+    "Sequence Parallelism — training on ultra-long sequences (millions of tokens)",
+    "Autotuning — automated configuration search for optimal performance",
+    "Universal Checkpointing — flexible and efficient checkpoint management",
+    "Multi-hardware support — NVIDIA, AMD, Intel Gaudi, Intel XPU, Huawei Ascend"
+  ],
+  "publicApiSurface": [
+    "deepspeed.initialize(model, optimizer, training_data, lr_scheduler, config)",
+    "deepspeed.InferenceEngine / deepspeed.init_inference(model, config)",
+    "deepspeed.zero.Init(config) — context manager for ZeRO-3 model initialization",
+    "deepspeed.PipelineModule — pipeline parallelism module",
+    "deepspeed.comm.init_distributed() — distributed initialization",
+    "deepspeed.DeepSpeedEngine — training engine wrapping PyTorch model",
+    "deepspeed.runtime.activation_checkpointing.checkpointing",
+    "deepspeed.moe.layer.MoE — mixture-of-experts layer",
+    "deepspeed.compression.compress(model, config) — model compression",
+    "deepspeed.autotuning — automated hyperparameter search",
+    "ds_report — CLI tool for environment and ops compatibility reporting",
+    "ds_ssh, deepspeed launcher — distributed training launch utilities"
+  ]
+}

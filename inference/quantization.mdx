@@ -1,0 +1,410 @@
+---
+title: "Quantization"
+description: "DeepSpeed supports INT8, INT4, FP6, and mixed-precision quantization for inference via ZeroQuant post-training quantization and MoQ quantization-aware training."
+keywords: ["quantization", "int8", "int4", "fp6", "zeroquant", "moq", "smoothquant", "w8a8", "w4a8"]
+---
+
+DeepSpeed provides several quantization paths for inference, ranging from zero-cost post-training quantization to training-time quantization-aware approaches. Quantization reduces both model size and inference cost by lowering the numerical precision of weights and activations.
+
+## Quantization approaches
+
+<Tabs>
+  <Tab title="ZeroQuant (post-training)">
+    ZeroQuant is a post-training quantization (PTQ) method that quantizes a trained model without retraining. It uses fine-grained, hardware-friendly quantization schemes for both weights and activations, and an optional layer-by-layer knowledge distillation (LKD) step to recover accuracy. ZeroQuant is the recommended starting point when training data is unavailable or GPU resources for QAT are limited.
+
+    - **INT8 (W8A8):** Zero-cost quantization. No retraining required.
+    - **INT4/INT8 mixed precision (W4A8):** Minimal resource requirements (e.g., ~31 seconds for BERT-base quantization).
+  </Tab>
+  <Tab title="MoQ (quantization-aware training)">
+    Mixture-of-Quantization (MoQ) is built on top of Quantization-Aware Training (QAT). It schedules multiple data precisions across training—starting high (e.g., FP16 or 16-bit) and stepping down to the target (e.g., INT8). It optionally uses second-order eigenvalue information to create a layer-wise schedule. MoQ produces higher accuracy than basic QAT for the same target precision.
+  </Tab>
+  <Tab title="FP6 (weight-only)">
+    The DeepSpeed-Inference v2 engine supports FP6 weight-only quantization (`wf6af16`): weights are stored in FP6 format and activations remain in FP16. This mode is configured through `RaggedInferenceEngineConfig` and is only available with the v2 engine.
+  </Tab>
+</Tabs>
+
+## INT8 inference (W8A8)
+
+For INT8 inference with kernel injection, set `dtype=torch.int8` in `init_inference()`. DeepSpeed selects INT8-optimized kernels automatically.
+
+```python
+import deepspeed
+import torch
+
+ds_engine = deepspeed.init_inference(
+    model,
+    dtype=torch.int8,
+    replace_with_kernel_inject=True,
+    tensor_parallel={"tp_size": world_size},
+)
+model = ds_engine.module
+```
+
+For models quantized using MoQ during training, pass the quantization settings (number of groups and whether MLP extra grouping was used):
+
+```python
+ds_engine = deepspeed.init_inference(
+    model,
+    checkpoint="./checkpoint.json",
+    dtype=torch.int8,
+    quantization_setting=(quantize_groups, mlp_extra_grouping),
+)
+```
+
+### `QuantizationConfig` parameters
+
+The `quant` field in `DeepSpeedInferenceConfig` accepts a `QuantizationConfig` dict:
+
+<ParamField path="quant.enabled" type="bool">
+  Enable quantization for inference. Default: `True` when `quant` is provided.
+</ParamField>
+
+<ParamField path="quant.weight.num_bits" type="int">
+  Number of bits for weight quantization. Default: `8`.
+</ParamField>
+
+<ParamField path="quant.weight.q_type" type="str">
+  Quantization type: `"symmetric"` or `"asymmetric"`. Default: `"symmetric"`.
+</ParamField>
+
+<ParamField path="quant.weight.q_groups" type="int">
+  Number of groups for group-wise weight quantization. A weight matrix is partitioned into this many groups, each quantized independently. More groups reduces quantization error but increases overhead. Default: `1`.
+</ParamField>
+
+<ParamField path="quant.activation.num_bits" type="int">
+  Number of bits for activation quantization. Default: `8`.
+</ParamField>
+
+<ParamField path="quant.activation.q_type" type="str">
+  Quantization type for activations: `"symmetric"` or `"asymmetric"`. Default: `"symmetric"`.
+</ParamField>
+
+<ParamField path="quant.qkv.enabled" type="bool">
+  Enable quantization of QKV projections. Default: `True`.
+</ParamField>
+
+## INT4/FP4 quantization (ZeroQuant W4A8)
+
+ZeroQuant supports INT4/INT8 mixed-precision quantization (W4A8: 4-bit weights, 8-bit activations). This requires going through the DeepSpeed Compression library's `init_compression` path, which performs post-training quantization using the compression config JSON.
+
+<Steps>
+  <Step title="Install DeepSpeed >= 0.7.0">
+    ```bash
+    pip install deepspeed>=0.7.0
+    ```
+  </Step>
+  <Step title="Define a compression config">
+    Create a JSON config that enables weight quantization with `target_bits: 4` and activation quantization at 8 bits:
+
+    ```json
+    {
+        "compression_training": {
+            "weight_quantization": {
+                "shared_parameters": {
+                    "enabled": true,
+                    "quantizer_kernel": true,
+                    "schedule_offset": 0,
+                    "quantize_groups": 8,
+                    "quantize_weight_in_forward": false,
+                    "symmetric": true,
+                    "quantize_bits": {
+                        "start_bits": 4,
+                        "target_bits": 4
+                    }
+                },
+                "different_groups": {
+                    "wq1": {
+                        "params": {"enabled": true},
+                        "modules": ["attention.self", "intermediate", "output.dense"]
+                    }
+                }
+            },
+            "activation_quantization": {
+                "shared_parameters": {
+                    "enabled": true,
+                    "quantization_type": "dynamic",
+                    "range_calibration": "dynamic",
+                    "schedule_offset": 0
+                },
+                "different_groups": {
+                    "aq1": {
+                        "params": {"bits": 8},
+                        "modules": ["attention.self", "intermediate", "output.dense"]
+                    }
+                }
+            }
+        }
+    }
+    ```
+  </Step>
+  <Step title="Apply compression to the model">
+    ```python
+    from deepspeed.compression.compress import init_compression, redundancy_clean
+
+    model = init_compression(model, ds_config)
+    # ... run calibration or fine-tuning ...
+    redundancy_clean(model, ds_config)
+    ```
+  </Step>
+  <Step title="Load the quantized model for inference">
+    ```python
+    import deepspeed, torch
+
+    ds_engine = deepspeed.init_inference(
+        model,
+        dtype=torch.int8,
+        replace_with_kernel_inject=True,
+    )
+    ```
+  </Step>
+</Steps>
+
+## FP6 quantization (v2 engine)
+
+FP6 weight-only quantization (`wf6af16`) is supported in DeepSpeed-Inference v2 via `RaggedInferenceEngineConfig`:
+
+```python
+from deepspeed.inference.v2.config_v2 import RaggedInferenceEngineConfig
+
+engine_config = RaggedInferenceEngineConfig(
+    tensor_parallel={"tp_size": 1},
+    quantization={"quantization_mode": "wf6af16"},
+)
+```
+
+<Note>
+FP6 quantization requires the v2 inference engine (`InferenceEngineV2`) and is not available via the `init_inference()` v1 API. Weights are stored in 6-bit floating point; activations remain in FP16.
+</Note>
+
+## W8A8 and W4A8 quantization schemes
+
+| Scheme | Weights | Activations | Method | Use case |
+|---|---|---|---|---|
+| W8A8 | INT8 | INT8 | ZeroQuant PTQ / MoQ QAT | General INT8 inference, balanced accuracy and speed |
+| W4A8 | INT4 | INT8 | ZeroQuant PTQ | Further model compression, slight accuracy trade-off |
+| W6A16 | FP6 | FP16 | v2 engine (`wf6af16`) | Memory reduction with near-FP16 accuracy |
+| W1A8 / W2A8 | 1-bit / 2-bit | INT8 | XTC extreme compression | Maximum compression (32–50× size reduction) |
+
+## ZeroQuant configuration options
+
+ZeroQuant is configured through the `compression_training` section of the DeepSpeed JSON config. The key fields:
+
+<CodeGroup>
+
+```json Weight quantization (INT8)
+{
+    "compression_training": {
+        "weight_quantization": {
+            "shared_parameters": {
+                "enabled": true,
+                "quantizer_kernel": true,
+                "quantize_groups": 8,
+                "quantize_weight_in_forward": false,
+                "symmetric": true,
+                "quantize_bits": {
+                    "start_bits": 8,
+                    "target_bits": 8
+                },
+                "schedule_offset": 0
+            },
+            "different_groups": {
+                "wq1": {
+                    "params": {"enabled": true},
+                    "modules": ["attention.self", "intermediate", "output.dense"]
+                }
+            }
+        }
+    }
+}
+```
+
+```json Activation quantization (INT8)
+{
+    "compression_training": {
+        "activation_quantization": {
+            "shared_parameters": {
+                "enabled": true,
+                "quantization_type": "dynamic",
+                "range_calibration": "dynamic",
+                "schedule_offset": 0
+            },
+            "different_groups": {
+                "aq1": {
+                    "params": {"bits": 8},
+                    "modules": ["attention.self", "intermediate", "output.dense"]
+                }
+            }
+        }
+    }
+}
+```
+
+</CodeGroup>
+
+### Key ZeroQuant fields
+
+<ParamField path="quantize_groups" type="int">
+  Number of groups for group-wise quantization of a weight matrix. Higher values reduce quantization error but increase memory. Under FP16 training, use at least 64 groups for stable training.
+</ParamField>
+
+<ParamField path="quantize_weight_in_forward" type="bool">
+  Set `true` for FP32 optimizer training. Set `false` for FP16 training.
+</ParamField>
+
+<ParamField path="range_calibration" type="str">
+  `"dynamic"` calibrates per token (transformer) or per image (CNN). `"static"` uses pre-computed statistics.
+</ParamField>
+
+<ParamField path="schedule_offset" type="int">
+  Training step at which quantization begins. Set to `0` for immediate quantization.
+</ParamField>
+
+## MoQ quantization-aware training
+
+MoQ schedules quantization across training, starting at a high precision (e.g., 12-bit or 16-bit) and stepping toward the target (typically 8-bit). It optionally uses Hessian eigenvalues to tune the per-layer schedule.
+
+```json
+{
+    "quantize_training": {
+        "enabled": true,
+        "quantize_verbose": true,
+        "quantizer_kernel": true,
+        "quantize-algo": {
+            "q_type": "symmetric"
+        },
+        "quantize_bits": {
+            "start_bits": 16,
+            "target_bits": 8
+        },
+        "quantize_schedule": {
+            "quantize_period": 400,
+            "schedule_offset": 0
+        },
+        "quantize_groups": 8
+    }
+}
+```
+
+### MoQ with eigenvalue-guided scheduling
+
+Enable eigenvalue-based layer sensitivity analysis to let DeepSpeed automatically extend the quantization period for sensitive layers (up to 5×):
+
+```json
+{
+    "quantize_training": {
+        "enabled": true,
+        "quantizer_kernel": true,
+        "quantize_type": "symmetric",
+        "quantize_bits": {
+            "start_bits": 12,
+            "target_bits": 8
+        },
+        "quantize_schedule": {
+            "quantize_period": 10,
+            "schedule_offset": 0
+        },
+        "quantize_groups": 8,
+        "eigenvalue": {
+            "enabled": true,
+            "max_iter": 50,
+            "tol": 0.01,
+            "stability": 0,
+            "gas_boundary_resolution": 1,
+            "layer_name": "bert.encoder.layer",
+            "layer_num": 12
+        }
+    }
+}
+```
+
+<Warning>
+Enabling eigenvalue computation significantly slows training. During FP16 training, some eigenvalues may become NaN or Inf for certain layers; DeepSpeed substitutes the maximum non-NaN eigenvalue in such cases. Start with a small `quantize_period` (e.g., 10) when using eigenvalues to ensure all precision-reduction phases complete before training ends.
+</Warning>
+
+### MoQ accuracy results (GLUE)
+
+MoQ consistently outperforms basic QAT and matches or exceeds FP16 accuracy on GLUE tasks:
+
+| Task | FP16 (no QAT) | Basic QAT | MoQ |
+|---|---|---|---|
+| STSB | 88.71 | 88.90 | **88.93** |
+| MRPC | 88.12 | 88.35 | **89.00** |
+| COLA | 56.78 | 52.78 | **59.33** |
+| SST-2 | 91.74 | 91.50 | **92.09** |
+| RTE | 65.30 | 64.20 | **67.15** |
+
+*BERT-base, 8 quantization groups, symmetric quantization*
+
+## Enabling quantization in `init_inference`
+
+<CodeGroup>
+
+```python INT8 kernel injection
+import deepspeed
+import torch
+
+# INT8 with optimized kernels (supported models only)
+ds_engine = deepspeed.init_inference(
+    model,
+    dtype=torch.int8,
+    replace_with_kernel_inject=True,
+    tensor_parallel={"tp_size": 1},
+)
+model = ds_engine.module
+```
+
+```python INT8 with quant config
+import deepspeed
+import torch
+
+# INT8 with explicit quantization config
+ds_engine = deepspeed.init_inference(
+    model,
+    dtype=torch.int8,
+    replace_with_kernel_inject=True,
+    quant={
+        "enabled": True,
+        "weight": {
+            "num_bits": 8,
+            "q_groups": 8,
+            "q_type": "symmetric",
+        },
+        "activation": {
+            "num_bits": 8,
+            "q_type": "symmetric",
+        },
+    },
+)
+model = ds_engine.module
+```
+
+```python INT8 from MoQ checkpoint
+import deepspeed
+import torch
+
+# Load a model that was quantized using MoQ during training
+# quantize_groups=8, mlp_extra_grouping=False
+ds_engine = deepspeed.init_inference(
+    model,
+    checkpoint="./checkpoint.json",
+    dtype=torch.int8,
+    quantization_setting=(8, False),
+)
+model = ds_engine.module
+```
+
+</CodeGroup>
+
+## Accuracy-performance trade-offs
+
+| Method | Model size reduction | Latency speedup | Accuracy impact |
+|---|---|---|---|
+| FP16 (baseline) | 2× vs FP32 | 1× | None |
+| INT8 (W8A8 ZeroQuant) | 4× vs FP32 | 1.5–2× | &lt;1% degradation |
+| INT4/INT8 (W4A8) | ~6–8× vs FP32 | 2–3× | 1–3% degradation |
+| FP6 (W6A16) | ~2.6× vs FP16 | ~1.2× | Minimal |
+| 1-bit (XTC) | 32× vs FP32 | 4–8× | ~3–5% degradation |
+
+<Tip>
+Start with INT8 ZeroQuant (zero retraining cost). If accuracy degradation is too large, apply MoQ quantization-aware training to recover accuracy. Use W4A8 only when memory constraints require it, since the accuracy trade-off is larger.
+</Tip>

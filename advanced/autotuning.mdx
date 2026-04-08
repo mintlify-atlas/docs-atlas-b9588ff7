@@ -1,0 +1,289 @@
+---
+title: "Autotuning"
+description: "Automatically discover the optimal DeepSpeed configuration — ZeRO stage, micro-batch size, and more — without writing any extra code."
+---
+
+Selecting the right DeepSpeed configuration is critical for training throughput but tedious to do by hand. The optimal micro-batch size, ZeRO stage, and ZeRO sub-options all depend on the model architecture, the number of GPUs, and their memory capacity. Getting this wrong can leave significant performance on the table, and the optimal settings change whenever the hardware changes.
+
+The **DeepSpeed Autotuner** solves this by automatically searching for the configuration that maximizes training throughput. It requires no code changes — only a flag on the launcher and a small addition to the config file.
+
+---
+
+## What Autotuning Does
+
+The Autotuner explores a configurable search space that includes:
+
+- **ZeRO optimization stage** (0, 1, 2, 3)
+- **Micro-batch size per GPU** (subject to memory constraints)
+- **ZeRO sub-options** such as `allgather_bucket_size`, `reduce_bucket_size`, `contiguous_gradients`, and `overlap_comm`
+
+It uses model metadata, system information, and heuristics to prune the space before running short training trials to measure throughput. The result is a ranked table of configurations along with the best config copied to a results directory.
+
+<Note>
+ZeRO offloading (CPU/NVMe) is not yet tuned by the Autotuner. The search covers compute-side ZeRO configurations only.
+</Note>
+
+---
+
+## Enabling Autotuning
+
+### 1. Add the launcher flag
+
+```bash
+deepspeed --autotuning run --num_gpus 8 train.py --deepspeed ds_config.json [other args]
+```
+
+The `run` subcommand runs autotuning and then immediately launches training with the best configuration found.
+
+### 2. Update ds_config.json
+
+```json
+{
+  "train_micro_batch_size_per_gpu": "auto",
+  "fp16": {
+    "enabled": true
+  },
+  "autotuning": {
+    "enabled": true
+  }
+}
+```
+
+Setting `"train_micro_batch_size_per_gpu": "auto"` tells DeepSpeed to let the Autotuner choose this value. If your training script also accepts this as a CLI argument, provide the mapping:
+
+```json
+{
+  "autotuning": {
+    "enabled": true,
+    "arg_mappings": {
+      "train_micro_batch_size_per_gpu": "--per_device_train_batch_size",
+      "gradient_accumulation_steps": "--gradient_accumulation_steps"
+    }
+  }
+}
+```
+
+`arg_mappings` tells the Autotuner how to translate DeepSpeed config keys into the command-line arguments your training script expects so it can launch experiments with different values.
+
+---
+
+## Full Example: GPT-2 Large on 16 V100s
+
+This example tunes a 774M-parameter GPT-2 large model (36 layers, 1280 hidden dim, 20 heads) on 16 NVIDIA V100 GPUs.
+
+### Install dependencies
+
+```bash
+git clone https://github.com/huggingface/transformers.git
+cd transformers && pip install .
+pip install datasets deepspeed[autotuning]
+```
+
+### ds_config.json
+
+```json
+{
+  "train_micro_batch_size_per_gpu": "auto",
+  "fp16": {
+    "enabled": true
+  },
+  "autotuning": {
+    "enabled": true,
+    "arg_mappings": {
+      "train_micro_batch_size_per_gpu": "--per_device_train_batch_size",
+      "gradient_accumulation_steps": "--gradient_accumulation_steps"
+    }
+  }
+}
+```
+
+### Launch script
+
+```bash
+export NNODES=1
+export NGPUS=16
+export MODEL_NAME="gpt2-large"
+export DS_CONFIG="ds_config.json"
+export OUTPUT_DIR="./output"
+export PER_DEVICE_TRAIN_BATCH_SIZE=1
+export GRADIENT_ACCUMULATION_STEPS=1
+export NEPOCHS=1
+
+deepspeed --autotuning run \
+  --num_nodes=$NNODES \
+  --num_gpus=$NGPUS \
+  $HF_PATH/transformers/examples/pytorch/language-modeling/run_clm.py \
+  --deepspeed $DS_CONFIG \
+  --model_name_or_path $MODEL_NAME \
+  --dataset_name wikitext \
+  --dataset_config_name wikitext-2-raw-v1 \
+  --do_train \
+  --fp16 \
+  --per_device_train_batch_size $PER_DEVICE_TRAIN_BATCH_SIZE \
+  --gradient_accumulation_steps $GRADIENT_ACCUMULATION_STEPS \
+  --learning_rate 2e-5 \
+  --num_train_epochs $NEPOCHS \
+  --output_dir $OUTPUT_DIR \
+  --overwrite_output_dir
+```
+
+---
+
+## Autotuning Output
+
+After completion, the Autotuner prints a summary table and writes results to `./autotuning_results/` (configurable):
+
+```
+Tuning completed in 0:27:33. Total experiments: 13.
+
+| tuning_space | num_experiments | best_metric_val | best_exp_name   |
+|:-------------|----------------:|----------------:|:----------------|
+| z0           |               4 |         59.0229 | z0_gas1_tmbspg2 |
+| z1           |               5 |         87.3017 | z1_gas1_tmbspg3 |
+| z2           |               3 |         77.8338 | z2_gas1_tmbspg3 |
+| z3           |               1 |            0.00 | z3_gas1_tmbspg3 |
+| global       |              13 |         87.3017 | z1_gas1_tmbspg3 |
+```
+
+The best experiment config is written to `./autotuning_results/best/` as a valid `ds_config.json` that you can use directly for production training runs.
+
+### Throughput comparison (GPT-2 large, 16 V100s)
+
+| Approach | Throughput (samples/sec) | Config |
+|----------|--------------------------|--------|
+| Vanilla HuggingFace (no DeepSpeed) | 27.9 | mbs=1 |
+| DeepSpeed hand-tuned | 56.8 | ZeRO-1, mbs=2 |
+| DeepSpeed autotuning | **69.1** | ZeRO-1, mbs=3 |
+
+Autotuning delivered a **2.48x** throughput improvement over the baseline and discovered a better configuration than the hand-tuned setting in under 30 minutes using only 13 short experiments.
+
+---
+
+## Configuration Reference
+
+The `autotuning` block in `ds_config.json` accepts the following options:
+
+```json
+{
+  "autotuning": {
+    "enabled": true,
+    "results_dir": "autotuning_results",
+    "exps_dir": "autotuning_exps",
+    "overwrite": true,
+    "metric": "throughput",
+    "metric_path": "",
+    "start_profile_step": 3,
+    "end_profile_step": 5,
+    "fast": true,
+    "max_train_batch_size": null,
+    "mp_size": 1,
+    "num_tuning_micro_batch_sizes": 3,
+    "tuner_type": "gridsearch",
+    "tuner_early_stopping": 5,
+    "tuner_num_trials": 50,
+    "arg_mappings": {}
+  }
+}
+```
+
+<Tabs>
+  <Tab title="Key options">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `enabled` | `false` | Enable autotuning |
+| `fast` | `true` | Fast mode: only measure a few steps per trial |
+| `metric` | `"throughput"` | Optimization target: `"throughput"` or `"latency"` |
+| `max_train_batch_size` | `null` | Upper bound on global batch size |
+| `mp_size` | `1` | Model parallelism (Megatron-style) degree |
+| `num_tuning_micro_batch_sizes` | `3` | How many mbs values to try per ZeRO stage |
+
+  </Tab>
+  <Tab title="Tuner options">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `tuner_type` | `"gridsearch"` | Search algorithm: `"gridsearch"`, `"random"`, or `"model_based"` |
+| `tuner_early_stopping` | `5` | Stop if no improvement after this many trials |
+| `tuner_num_trials` | `50` | Maximum total trials for non-grid search |
+| `start_profile_step` | `3` | Warmup steps before measuring throughput |
+| `end_profile_step` | `5` | Stop measuring after this step |
+
+  </Tab>
+  <Tab title="Directory options">
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `results_dir` | `"autotuning_results"` | Where best configs are written |
+| `exps_dir` | `"autotuning_exps"` | Where per-experiment configs and logs are written |
+| `overwrite` | `true` | Clear previous experiment directories before starting |
+
+  </Tab>
+</Tabs>
+
+---
+
+## Using the Best Config in Production
+
+After autotuning, use the generated config for your full training run:
+
+```bash
+# Run training using the autotuning-selected configuration
+deepspeed --num_gpus 16 train.py \
+  --deepspeed ./autotuning_results/best/ds_config.json \
+  [other args]
+```
+
+Or copy the relevant fields (`zero_optimization`, `train_micro_batch_size_per_gpu`, etc.) into your existing config.
+
+---
+
+## Tips and Troubleshooting
+
+<Accordion title="Autotuning is using too many GPU hours">
+
+Enable fast mode (default) with `"fast": true`. Each trial only runs a handful of steps. Reduce `num_tuning_micro_batch_sizes` to shrink the search space further:
+
+```json
+{
+  "autotuning": {
+    "enabled": true,
+    "fast": true,
+    "num_tuning_micro_batch_sizes": 2
+  }
+}
+```
+
+</Accordion>
+
+<Accordion title="Autotuning fails with out-of-memory errors on all trials">
+
+If every ZeRO stage runs OOM, the minimum micro-batch size (1) is already too large. Consider:
+- Enabling activation checkpointing in the base config before autotuning
+- Using gradient accumulation to lower the effective per-step memory requirement
+- Reducing `max_train_batch_size` to prevent the tuner from trying large batches
+
+</Accordion>
+
+<Accordion title="My training script has different argument names">
+
+Provide mappings in `arg_mappings`. Any DeepSpeed config key that you want to pass to your script as a CLI argument needs an entry:
+
+```json
+{
+  "autotuning": {
+    "arg_mappings": {
+      "train_micro_batch_size_per_gpu": "--batch_size",
+      "gradient_accumulation_steps": "--grad_accum"
+    }
+  }
+}
+```
+
+</Accordion>
+
+<Accordion title="Using autotuning with AzureML">
+
+DeepSpeed autotuning works natively with AzureML jobs. See the [azureml-examples repository](https://github.com/Azure/azureml-examples/tree/main/cli/jobs/deepspeed/deepspeed-autotuning) for a complete job definition example.
+
+</Accordion>

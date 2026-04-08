@@ -1,97 +1,93 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "DeepSpeed"
+description: "A deep learning optimization library that makes distributed training and inference of large-scale models easy, efficient, and effective."
 ---
 
-## Setting up
+DeepSpeed is an open-source deep learning optimization library for PyTorch that enables training and inference of massive models — from billions to trillions of parameters — on GPU clusters. It provides industry-leading memory efficiency, communication optimizations, and hardware support across NVIDIA, AMD, Intel, and Huawei accelerators.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install DeepSpeed via pip and verify your environment with `ds_report`
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get your first DeepSpeed training job running in minutes
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="ZeRO Optimization" icon="memory" href="/training/zero-optimization">
+    Train trillion-parameter models with ZeRO memory optimization stages 1, 2, and 3
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Inference" icon="bolt" href="/inference/overview">
+    Deploy optimized transformer inference with DeepSpeed-Inference
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Core capabilities
 
-Everything you need to create world-class documentation.
+<CardGroup cols={2}>
+  <Card title="3D Parallelism" icon="cubes" href="/training/parallelism">
+    Combine data, tensor, and pipeline parallelism for extreme scale
+  </Card>
+  <Card title="Mixed Precision" icon="sliders" href="/training/mixed-precision">
+    FP16 and BF16 training with automatic loss scaling
+  </Card>
+  <Card title="Mixture of Experts" icon="network-wired" href="/training/mixture-of-experts">
+    Scale to trillion parameters with sparse MoE architectures
+  </Card>
+  <Card title="Model Compression" icon="compress" href="/advanced/compression">
+    Quantization, pruning, and knowledge distillation for efficient deployment
+  </Card>
+  <Card title="Sequence Parallelism" icon="align-left" href="/advanced/sequence-parallelism">
+    Train on multi-million token sequences with Ulysses and ALST
+  </Card>
+  <Card title="Autotuning" icon="wand-magic-sparkles" href="/advanced/autotuning">
+    Automatically discover optimal DeepSpeed configurations
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## Get started
 
-## Need inspiration?
+<Steps>
+  <Step title="Install DeepSpeed">
+    Install via pip with PyTorch already available in your environment:
+    ```bash
+    pip install deepspeed
+    ```
+  </Step>
+  <Step title="Verify your installation">
+    Run the DeepSpeed environment report to confirm ops compatibility:
+    ```bash
+    ds_report
+    ```
+  </Step>
+  <Step title="Initialize DeepSpeed in your training script">
+    Wrap your model and optimizer with `deepspeed.initialize`:
+    ```python
+    import deepspeed
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    model_engine, optimizer, _, _ = deepspeed.initialize(
+        args=args,
+        model=model,
+        model_parameters=params,
+        config="ds_config.json"
+    )
+    ```
+  </Step>
+  <Step title="Launch distributed training">
+    Use the DeepSpeed launcher to run across multiple GPUs:
+    ```bash
+    deepspeed --num_gpus=8 train.py --deepspeed_config ds_config.json
+    ```
+  </Step>
+</Steps>
+
+## Why DeepSpeed?
+
+DeepSpeed has powered some of the world's largest language models including Megatron-Turing NLG (530B), BLOOM (176B), and many others. It integrates seamlessly with Hugging Face Transformers, PyTorch Lightning, and other popular frameworks.
+
+<CardGroup cols={2}>
+  <Card title="Configuration reference" icon="gear" href="/configuration/config-json">
+    Complete reference for all DeepSpeed JSON configuration options
+  </Card>
+  <Card title="API reference" icon="code" href="/api/initialize">
+    Full Python API documentation for DeepSpeed
+  </Card>
+</CardGroup>

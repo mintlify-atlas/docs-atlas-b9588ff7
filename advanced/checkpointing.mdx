@@ -1,0 +1,338 @@
+---
+title: "Checkpointing"
+description: "Save and resume training with DeepSpeed's flexible checkpointing system, including Universal Checkpointing, activation checkpointing, and async I/O."
+---
+
+DeepSpeed provides a robust checkpointing system designed for distributed large-model training. It handles sharded optimizer states, model parameters across ZeRO stages, tensor parallelism, and pipeline parallelism — all with minimal code changes.
+
+## Save and Load API
+
+The core checkpointing API is exposed through the DeepSpeed engine object returned by `deepspeed.initialize()`.
+
+### Saving a Checkpoint
+
+```python
+import deepspeed
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    model_parameters=model.parameters(),
+    config=ds_config,
+)
+
+# Save at a given step
+model_engine.save_checkpoint(save_dir="./checkpoints", tag="step_1000")
+```
+
+`save_checkpoint(save_dir, tag=None, client_state={}, save_latest=True)` writes:
+- Model state (sharded across ranks under ZeRO)
+- Optimizer states
+- Learning rate scheduler state
+- Any extra client state you pass via `client_state`
+
+By default it also writes a `latest` file so the loader can find the most recent checkpoint automatically.
+
+### Resuming from a Checkpoint
+
+```python
+_, client_state = model_engine.load_checkpoint(
+    load_dir="./checkpoints",
+    tag="step_1000",         # omit to load latest
+    load_module_strict=True,
+)
+
+# Restore training loop state from client_state
+start_step = client_state.get("step", 0)
+```
+
+`load_checkpoint` returns a tuple of `(load_path, client_state)`. Passing `tag=None` loads whatever tag is recorded in the `latest` file.
+
+### Full Training Loop Example
+
+```python
+import deepspeed
+import torch
+
+ds_config = {
+    "train_micro_batch_size_per_gpu": 4,
+    "optimizer": {"type": "AdamW", "params": {"lr": 3e-4}},
+    "fp16": {"enabled": True},
+    "zero_optimization": {"stage": 2},
+    "checkpoint": {
+        "tag_validation": "Warn"
+    }
+}
+
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    model_parameters=model.parameters(),
+    config=ds_config,
+)
+
+# Resume if a checkpoint exists
+ckpt_path, client_state = model_engine.load_checkpoint("./checkpoints")
+start_step = client_state["step"] if client_state else 0
+
+for step in range(start_step, total_steps):
+    loss = model_engine(batch)
+    model_engine.backward(loss)
+    model_engine.step()
+
+    if step % save_every == 0:
+        model_engine.save_checkpoint(
+            "./checkpoints",
+            tag=f"step_{step}",
+            client_state={"step": step},
+        )
+```
+
+---
+
+## Checkpoint File Structure
+
+When saving with ZeRO stage 2 or 3, checkpoint files are written per rank:
+
+```
+checkpoints/
+  latest                          # contains the tag of the most recent checkpoint
+  step_1000/
+    mp_rank_00_model_states.pt    # model + scheduler state (rank 0)
+    zero_pp_rank_0_mp_rank_00_optim_states.pt   # ZeRO optimizer state (rank 0)
+    zero_pp_rank_1_mp_rank_00_optim_states.pt   # ZeRO optimizer state (rank 1)
+    ...
+```
+
+With ZeRO stage 3, model parameters are also sharded across the optimizer state files.
+
+---
+
+## Tag-Based Checkpointing
+
+Tags identify checkpoint versions. If no tag is specified, DeepSpeed generates one from the global step counter.
+
+```python
+# Save with an explicit tag
+model_engine.save_checkpoint("./checkpoints", tag="epoch_3")
+
+# Load a specific tag
+model_engine.load_checkpoint("./checkpoints", tag="epoch_3")
+```
+
+Tag validation behavior is controlled by `checkpoint.tag_validation` in the config:
+
+```json
+{
+  "checkpoint": {
+    "tag_validation": "Warn"
+  }
+}
+```
+
+| Value | Behavior |
+|-------|----------|
+| `"Warn"` | Log a warning if the tag is inconsistent across ranks (default) |
+| `"Ignore"` | Silently skip tag validation |
+| `"Fail"` | Raise an error if tags are inconsistent |
+
+---
+
+## Universal Checkpointing
+
+Universal Checkpointing allows checkpoints saved under one parallelism configuration (e.g., ZeRO stage 3, 8-way tensor parallelism) to be loaded under a completely different configuration (e.g., ZeRO stage 1, pipeline parallelism). This is essential for resuming pre-trained models with different hardware topologies or for fine-tuning with fewer GPUs.
+
+<Steps>
+
+### Step 1: Save a Standard ZeRO Checkpoint
+
+Train your model and save a checkpoint normally:
+
+```python
+engine.save_checkpoint("./checkpoints", tag="pretrain_step_50000")
+```
+
+### Step 2: Convert to Universal Format
+
+Use the `ds_to_universal.py` conversion script:
+
+```bash
+python deepspeed/checkpoint/ds_to_universal.py \
+  --input_folder ./checkpoints/pretrain_step_50000 \
+  --output_folder ./universal_checkpoints/pretrain_step_50000
+```
+
+Pass `--help` to see additional options such as `--num_extract_workers` for parallelizing the conversion.
+
+### Step 3: Resume with Universal Checkpoint
+
+Add `"universal_checkpoint": true` to your DeepSpeed config and point the loader at the converted folder:
+
+```json
+{
+  "zero_optimization": { "stage": 3 },
+  "universal_checkpoint": true
+}
+```
+
+```python
+model_engine.load_checkpoint("./universal_checkpoints", tag="pretrain_step_50000")
+```
+
+DeepSpeed will automatically merge and re-shard model parameters to match the new parallelism topology.
+
+</Steps>
+
+### Universal Checkpointing with AutoTP
+
+When Automatic Tensor Parallelism (AutoTP) is enabled, DeepSpeed attaches `UNIVERSAL_CHECKPOINT_INFO` metadata to the checkpoint, describing how tensor-parallel parameters were partitioned (row-parallel, column-parallel, fused QKV, etc.).
+
+```json
+{
+  "zero_optimization": { "stage": 2 },
+  "bf16": { "enabled": true },
+  "tensor_parallel": { "autotp_size": 4 }
+}
+```
+
+Save normally during training, then convert with `ds_to_universal.py`. The conversion script reads the embedded metadata to correctly reassemble fused weights.
+
+<Note>
+Universal Checkpoint conversion must be run after training completes (or at a checkpoint boundary), not on-the-fly. The conversion is a one-time offline step.
+</Note>
+
+---
+
+## Activation Checkpointing
+
+Activation checkpointing (also called gradient checkpointing) trades compute for memory by discarding intermediate activations during the forward pass and recomputing them during the backward pass.
+
+```python
+import deepspeed
+from deepspeed import checkpointing
+
+# Enable activation checkpointing in the config
+ds_config = {
+    "activation_checkpointing": {
+        "partition_activations": True,
+        "cpu_checkpointing": False,
+        "contiguous_memory_optimization": True,
+        "number_checkpoints": 4,
+        "synchronize_checkpoint_boundary": False,
+        "profile": False
+    }
+}
+```
+
+Then wrap forward calls in your model:
+
+```python
+# Replace torch.utils.checkpoint.checkpoint with DeepSpeed's version
+from deepspeed.checkpointing import checkpoint
+
+class TransformerLayer(torch.nn.Module):
+    def forward(self, x):
+        return checkpoint(self._forward_impl, x)
+
+    def _forward_impl(self, x):
+        # ... attention, MLP, etc.
+        return x
+```
+
+### Activation Checkpointing Config Options
+
+| Option | Type | Description |
+|--------|------|-------------|
+| `partition_activations` | bool | Partition activations across tensor-parallel ranks |
+| `cpu_checkpointing` | bool | Offload checkpointed activations to CPU |
+| `contiguous_memory_optimization` | bool | Pack checkpoints into contiguous buffers |
+| `number_checkpoints` | int | Pre-allocate contiguous buffers for this many checkpoints |
+| `synchronize_checkpoint_boundary` | bool | Insert a CUDA sync between checkpointed segments |
+
+<Tip>
+Enable `partition_activations: true` when using tensor or pipeline parallelism to avoid redundant activation storage on each rank.
+</Tip>
+
+---
+
+## Async Checkpointing
+
+DeepSpeed supports asynchronous (non-blocking) checkpoint writes so that training can continue while the checkpoint is being persisted to disk. This is configured through the `writer` block inside `checkpoint`:
+
+```json
+{
+  "checkpoint": {
+    "writer": {
+      "type": "fast",
+      "decoupled": true,
+      "io_buffer_size": 67108864,
+      "io_buffer_double": true,
+      "show_statistics": false,
+      "data_parallel": "socket",
+      "io_multiplier": 2
+    }
+  }
+}
+```
+
+| Writer Option | Default | Description |
+|---------------|---------|-------------|
+| `type` | `"fast"` | Serializer: `"mock"`, `"python"`, or `"fast"` (C++ I/O) |
+| `decoupled` | `false` | Write checkpoint asynchronously in a background thread |
+| `io_buffer_size` | `67108864` | I/O buffer size in bytes (64 MB) |
+| `io_buffer_double` | `true` | Use double-buffering for overlap |
+| `data_parallel` | `null` | Coordinate writes by `"replica"`, `"socket"`, or `"machine"` |
+| `io_multiplier` | `1` | Number of parallel I/O streams |
+
+<Warning>
+When using `decoupled: true`, ensure training does not modify checkpoint data until the background write completes. Call `model_engine.empty_partition_cache()` before the next checkpoint if needed.
+</Warning>
+
+---
+
+## Advanced Configuration Reference
+
+<Accordion title="Full checkpoint config block">
+
+```json
+{
+  "checkpoint": {
+    "tag_validation": "Warn",
+    "checkpoint_serialization": true,
+    "writer": {
+      "type": "fast",
+      "decoupled": false,
+      "io_buffer_size": 67108864,
+      "io_buffer_double": true,
+      "show_statistics": false,
+      "data_parallel": null,
+      "io_multiplier": 1
+    }
+  }
+}
+```
+
+</Accordion>
+
+<Accordion title="What does load_checkpoint return?">
+
+`load_checkpoint(load_dir, tag=None, load_module_strict=True, load_optimizer_states=True, load_lr_scheduler_states=True)` returns `(load_path, client_state)`.
+
+- `load_path` — absolute path to the checkpoint directory that was loaded, or `None` if nothing was found.
+- `client_state` — the dictionary previously passed to `save_checkpoint(..., client_state={...})`.
+
+If no checkpoint exists, both values are `None`.
+
+</Accordion>
+
+<Accordion title="Can I checkpoint only the model weights?">
+
+Yes. Pass `load_optimizer_states=False` and `load_lr_scheduler_states=False` to `load_checkpoint`. This is useful when loading a pre-trained model for fine-tuning with a fresh optimizer.
+
+```python
+model_engine.load_checkpoint(
+    "./pretrained",
+    load_optimizer_states=False,
+    load_lr_scheduler_states=False,
+)
+```
+
+</Accordion>

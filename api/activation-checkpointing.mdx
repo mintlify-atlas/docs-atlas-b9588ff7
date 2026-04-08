@@ -1,0 +1,405 @@
+---
+title: "Activation Checkpointing"
+description: "Trade recomputation for memory by checkpointing activations during the forward pass"
+---
+
+## Overview
+
+Activation checkpointing (also called gradient checkpointing) is a technique that reduces peak GPU memory by **not storing intermediate activations** during the forward pass. Instead, the activations needed for the backward pass are recomputed on-the-fly from a saved checkpoint at layer boundaries.
+
+This trades memory for compute: training peak memory scales with the **square root** of the number of layers rather than linearly, at the cost of one additional forward pass per checkpointed segment.
+
+DeepSpeed's `deepspeed.checkpointing` module is a drop-in replacement for `torch.utils.checkpoint` that adds:
+
+- **Activation partitioning** across tensor-parallel ranks (reduces per-GPU memory further)
+- **CPU checkpointing** — offloads activations to CPU RAM instead of GPU HBM
+- **Contiguous memory optimization** — packs activations into a single contiguous buffer to reduce fragmentation
+- **RNG state management** — correctly restores CUDA random states during recomputation, critical for dropout in model-parallel regions
+- **Profile integration** — optional timing of forward/backward checkpoint segments
+
+<Note>
+`deepspeed.checkpointing` is fully compatible with `torch.utils.checkpoint`. Replacing the import is the only required change for basic usage.
+</Note>
+
+---
+
+## `configure`
+
+Configure DeepSpeed activation checkpointing before training begins. Must be called after model parallelism (MPU) is initialized, if used.
+
+```python
+import deepspeed.checkpointing as checkpointing
+
+checkpointing.configure(
+    mpu_,
+    deepspeed_config=None,
+    partition_activations=None,
+    contiguous_checkpointing=None,
+    num_checkpoints=None,
+    checkpoint_in_cpu=None,
+    synchronize=None,
+    profile=None,
+)
+```
+
+<ParamField path="mpu_" type="object | None">
+  Model Parallel Unit. An object that implements:
+  - `get_model_parallel_rank()` / `get_tensor_model_parallel_rank()`
+  - `get_model_parallel_world_size()` / `get_tensor_model_parallel_world_size()`
+  - `get_model_parallel_group()` / `get_tensor_model_parallel_group()`
+
+  Pass `None` when not using model parallelism.
+</ParamField>
+
+<ParamField path="deepspeed_config" type="str | None">
+  Path to a DeepSpeed configuration JSON file. Settings from the file are applied first, then overridden by any explicitly passed parameters.
+</ParamField>
+
+<ParamField path="partition_activations" type="bool | None">
+  When `True`, activation checkpoints are partitioned across tensor-parallel ranks, reducing the per-GPU memory footprint proportionally to `mp_size`. Defaults to `False`.
+</ParamField>
+
+<ParamField path="contiguous_checkpointing" type="bool | None">
+  When `True`, all activation checkpoints are copied into a single contiguous memory buffer, reducing memory fragmentation. Requires `partition_activations=True` and `num_checkpoints`. Defaults to `False`.
+</ParamField>
+
+<ParamField path="num_checkpoints" type="int | None">
+  Number of activation checkpoints stored during the forward pass. Required when `contiguous_checkpointing=True` — used to pre-allocate the contiguous buffer.
+</ParamField>
+
+<ParamField path="checkpoint_in_cpu" type="bool | None">
+  When `True`, activation checkpoints are moved to CPU memory. Requires `partition_activations=True`. Defaults to `False`.
+</ParamField>
+
+<ParamField path="synchronize" type="bool | None">
+  When `True`, inserts `accelerator.synchronize()` at the start and end of each forward/backward checkpoint call for accurate profiling. Defaults to `False`.
+</ParamField>
+
+<ParamField path="profile" type="bool | None">
+  When `True`, logs the wall-clock time for each forward and backward checkpoint segment. Defaults to `False`.
+</ParamField>
+
+**Example — no model parallelism:**
+
+```python
+import deepspeed.checkpointing as checkpointing
+
+checkpointing.configure(
+    mpu_=None,
+    partition_activations=False,
+    checkpoint_in_cpu=False,
+)
+```
+
+**Example — with tensor parallelism:**
+
+```python
+import deepspeed.checkpointing as checkpointing
+from megatron import mpu
+
+checkpointing.configure(
+    mpu_=mpu,
+    partition_activations=True,
+    contiguous_checkpointing=True,
+    num_checkpoints=24,   # number of transformer layers
+)
+```
+
+---
+
+## `checkpoint`
+
+Run a function with activation checkpointing. This is a drop-in replacement for `torch.utils.checkpoint.checkpoint`.
+
+```python
+import deepspeed.checkpointing as checkpointing
+
+output = checkpointing.checkpoint(function, *args)
+```
+
+<ParamField path="function" type="callable">
+  The function (typically the forward pass of a layer or block) to checkpoint. It must be **deterministic** — calling it twice with the same inputs must produce the same outputs.
+</ParamField>
+
+<ParamField path="*args" type="Any">
+  Positional arguments passed through to `function`. Tensor arguments that are floating-point and at least `mp_size` elements will be checkpointed.
+</ParamField>
+
+<ResponseField name="returns" type="torch.Tensor | tuple[torch.Tensor, ...]">
+  Output(s) of `function`. The forward pass runs with `torch.no_grad()` and the backward pass triggers recomputation automatically through autograd.
+</ResponseField>
+
+<Warning>
+The checkpointed `function` must not have side effects that depend on the number of times it is called. It will be called **twice**: once during the forward pass (with `no_grad`) and once during the backward pass for recomputation.
+</Warning>
+
+---
+
+## `get_cuda_rng_tracker`
+
+Returns the global `CudaRNGStatesTracker` used to manage CUDA random states across model-parallel ranks.
+
+```python
+import deepspeed.checkpointing as checkpointing
+
+tracker = checkpointing.get_cuda_rng_tracker()
+```
+
+<ResponseField name="returns" type="CudaRNGStatesTracker">
+  The global RNG state tracker instance.
+</ResponseField>
+
+### `CudaRNGStatesTracker`
+
+Manages named CUDA RNG states so that operations in model-parallel regions (e.g. dropout) produce the same results on recomputation.
+
+```python
+tracker = checkpointing.get_cuda_rng_tracker()
+
+# Register a new state with a given seed
+tracker.add(name="model-parallel-rng", seed=42)
+
+# Fork into that state, do operations, then restore the original state
+with tracker.fork(name="model-parallel-rng"):
+    # Operations here use the forked RNG state
+    output = dropout(hidden_states)
+# Original RNG state is restored here
+```
+
+#### `add`
+
+```python
+tracker.add(name: str, seed: int)
+```
+
+<ParamField path="name" type="str">
+  Unique name for the RNG state.
+</ParamField>
+
+<ParamField path="seed" type="int">
+  Seed used to initialize this state. Each seed can only be registered once.
+</ParamField>
+
+#### `fork`
+
+```python
+with tracker.fork(name: str = "model-parallel-rng"):
+    ...
+```
+
+Context manager that switches to the named RNG state on entry and restores the original state on exit. Also saves the state after the `with` block for future `fork` calls.
+
+#### `get_states` / `set_states`
+
+```python
+states = tracker.get_states()  # dict[str, torch.ByteTensor]
+tracker.set_states(states)
+```
+
+Save and restore the full tracker state. Used internally by `CheckpointFunction` to capture and replay RNG states during recomputation.
+
+#### `reset`
+
+```python
+tracker.reset()
+```
+
+Clears all registered states. Typically called before re-initializing model-parallel seeds.
+
+---
+
+## `model_parallel_cuda_manual_seed`
+
+Initialize both the default (data-parallel) and model-parallel RNG states from a single base seed.
+
+```python
+checkpointing.model_parallel_cuda_manual_seed(seed: int)
+```
+
+<ParamField path="seed" type="int">
+  Base seed. The data-parallel seed equals `seed`. The model-parallel seed equals `seed + 2718 + tp_rank`, ensuring different tensor-parallel ranks draw different random numbers.
+</ParamField>
+
+<Note>
+Call this function **after** `configure()` has been called with a valid MPU. It replaces any `torch.cuda.manual_seed` calls you would otherwise make.
+</Note>
+
+---
+
+## Additional Utilities
+
+```python
+# Check if configure() has been called
+checkpointing.is_configured() -> bool
+
+# Enable/disable activation partitioning at runtime
+checkpointing.partition_activations_in_checkpoint(partition_activation: bool)
+
+# Set the number of checkpointed layers (required for contiguous checkpointing)
+checkpointing.set_num_layers(nlayers: int)
+
+# Reset contiguous memory buffers (call during eval with multiple forward passes)
+checkpointing.reset()
+```
+
+---
+
+## Complete Example: Transformer Layer
+
+The following example shows activation checkpointing applied to a standard transformer layer with optional model parallelism.
+
+```python
+import torch
+import torch.nn as nn
+import deepspeed
+import deepspeed.checkpointing as checkpointing
+
+
+class TransformerLayer(nn.Module):
+    def __init__(self, hidden_size, num_heads, ffn_size, dropout_p=0.1):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(hidden_size, num_heads, dropout=dropout_p, batch_first=True)
+        self.norm1 = nn.LayerNorm(hidden_size)
+        self.norm2 = nn.LayerNorm(hidden_size)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_size, ffn_size),
+            nn.GELU(),
+            nn.Dropout(dropout_p),
+            nn.Linear(ffn_size, hidden_size),
+            nn.Dropout(dropout_p),
+        )
+
+    def forward(self, x):
+        # Self-attention + residual
+        attn_out, _ = self.attn(x, x, x)
+        x = self.norm1(x + attn_out)
+        # FFN + residual
+        x = self.norm2(x + self.ffn(x))
+        return x
+
+
+class TransformerModel(nn.Module):
+    def __init__(self, num_layers, hidden_size, num_heads, ffn_size):
+        super().__init__()
+        self.layers = nn.ModuleList([
+            TransformerLayer(hidden_size, num_heads, ffn_size)
+            for _ in range(num_layers)
+        ])
+
+    def forward(self, x):
+        for layer in self.layers:
+            # Checkpoint each transformer layer individually.
+            # The layer's forward() is called with no_grad during the forward pass
+            # and recomputed during the backward pass.
+            x = checkpointing.checkpoint(layer, x)
+        return x
+
+
+# ── Setup ──────────────────────────────────────────────────────────────────────
+
+NUM_LAYERS = 24
+
+# Configure checkpointing (no model parallelism in this example)
+checkpointing.configure(
+    mpu_=None,
+    partition_activations=False,
+    checkpoint_in_cpu=False,
+    num_checkpoints=NUM_LAYERS,
+)
+
+model = TransformerModel(
+    num_layers=NUM_LAYERS,
+    hidden_size=1024,
+    num_heads=16,
+    ffn_size=4096,
+)
+
+# Initialize DeepSpeed
+model_engine, optimizer, _, _ = deepspeed.initialize(
+    model=model,
+    config={
+        "train_micro_batch_size_per_gpu": 4,
+        "optimizer": {"type": "Adam", "params": {"lr": 1e-4}},
+        "activation_checkpointing": {
+            "partition_activations": False,
+            "cpu_checkpointing": False,
+            "contiguous_memory_optimization": False,
+        },
+    },
+)
+
+# ── Training loop ──────────────────────────────────────────────────────────────
+
+for step, (inputs, labels) in enumerate(data_loader):
+    inputs = inputs.to(model_engine.local_rank)
+    labels = labels.to(model_engine.local_rank)
+
+    outputs = model_engine(inputs)
+    loss = criterion(outputs, labels)
+
+    model_engine.backward(loss)
+    model_engine.step()
+```
+
+---
+
+## Activation Checkpointing in `ds_config.json`
+
+Configure checkpointing directly in the DeepSpeed config file:
+
+```json
+{
+  "activation_checkpointing": {
+    "partition_activations": false,
+    "cpu_checkpointing": false,
+    "contiguous_memory_optimization": false,
+    "number_checkpoints": null,
+    "synchronize_checkpoint_boundary": false,
+    "profile": false
+  }
+}
+```
+
+| Option | Description |
+|--------|-------------|
+| `partition_activations` | Partition activation checkpoints across tensor-parallel ranks |
+| `cpu_checkpointing` | Offload checkpoints to CPU memory (requires `partition_activations`) |
+| `contiguous_memory_optimization` | Pack checkpoints into a contiguous buffer (requires `partition_activations` and `number_checkpoints`) |
+| `number_checkpoints` | Number of layers being checkpointed; used to size the contiguous buffer |
+| `synchronize_checkpoint_boundary` | Insert a CUDA synchronize at each checkpoint boundary |
+| `profile` | Log forward/backward timing for each checkpoint segment |
+
+---
+
+## Memory Savings
+
+<Accordion title="How much memory does checkpointing save?">
+
+Without checkpointing, memory scales **linearly** with the number of layers:
+
+```
+peak_memory ≈ O(num_layers × hidden_size × seq_len)
+```
+
+With activation checkpointing at every layer, peak memory is reduced to:
+
+```
+peak_memory ≈ O(sqrt(num_layers) × hidden_size × seq_len)
+```
+
+For a 24-layer model this is a ~4.9× reduction in activation memory at the cost of ~33% additional compute (one extra forward pass per training step).
+
+Combining activation checkpointing with `partition_activations=True` in a tensor-parallel setting of size `mp_size` gives a further `mp_size` reduction in per-GPU activation memory.
+
+</Accordion>
+
+<Accordion title="CPU checkpointing">
+
+When `checkpoint_in_cpu=True`, checkpointed activations are moved from GPU HBM to CPU RAM and moved back to GPU during recomputation. This allows training models that would otherwise exceed GPU memory, at the cost of PCIe transfer overhead.
+
+Requirements:
+- `partition_activations=True` must also be set
+- Sufficient CPU RAM must be available
+- PCIe bandwidth becomes the primary bottleneck for large activations
+
+</Accordion>

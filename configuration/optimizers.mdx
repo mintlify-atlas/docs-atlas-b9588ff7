@@ -1,0 +1,418 @@
+---
+title: "Optimizers"
+description: "Built-in optimizers and learning rate schedulers available in DeepSpeed, with configuration syntax, parameters, and recommendations for when to use each."
+keywords: ["deepspeed", "optimizer", "adam", "adamw", "lamb", "muon", "onebitadam", "scheduler", "warmup", "lr"]
+---
+
+DeepSpeed provides a set of built-in, performance-tuned optimizers that integrate with ZeRO memory optimization and CPU/NVMe offloading. For any optimizer not listed here, DeepSpeed falls back to the corresponding `torch.optim` implementation.
+
+Configure the optimizer inside `ds_config.json` using the `optimizer` key:
+
+```json
+"optimizer": {
+  "type": "<OptimizerName>",
+  "params": {
+    "lr": 1e-3,
+    ...
+  }
+}
+```
+
+DeepSpeed calls `optimizer.step()` automatically inside `model_engine.step()`.
+
+---
+
+## Built-in optimizers
+
+<AccordionGroup>
+
+<Accordion title="Adam / AdamW">
+
+DeepSpeed's `Adam` implementation defaults to AdamW (L2 regularization) behavior. Use `"torch_adam": true` to fall back to the standard PyTorch Adam implementation, or `"adam_w_mode": false` to disable AdamW behavior.
+
+<Tip>
+For GPU training, DeepSpeed uses a fused CUDA Adam kernel by default (`FusedAdam`), which is significantly faster than PyTorch's built-in Adam. Set `"torch_adam": true` only when the fused kernel is unavailable or incompatible.
+</Tip>
+
+```json
+"optimizer": {
+  "type": "Adam",
+  "params": {
+    "lr": 1e-3,
+    "betas": [0.9, 0.999],
+    "eps": 1e-8,
+    "weight_decay": 1e-2,
+    "torch_adam": false,
+    "adam_w_mode": true
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate. |
+| `betas` | [float, float] | `[0.9, 0.999]` | Coefficients for computing running averages of gradient and its square. |
+| `eps` | float | `1e-8` | Term added to the denominator for numerical stability. |
+| `weight_decay` | float | `0.0` | L2 penalty coefficient. |
+| `torch_adam` | boolean | `false` | Use `torch.optim.Adam` instead of DeepSpeed's fused Adam. |
+| `adam_w_mode` | boolean | `true` | Apply AdamW (decoupled weight decay). Set `false` for vanilla Adam behavior. |
+
+**Use `Adam`/`AdamW` when:** training transformer models or any general-purpose deep learning workload. This is the most widely used optimizer in large-model training.
+
+</Accordion>
+
+<Accordion title="Lamb">
+
+LAMB (Layer-wise Adaptive Moments optimizer for Batch training) scales the Adam update by the ratio of the parameter norm to the gradient norm. This allows stable training with very large batch sizes.
+
+```json
+"optimizer": {
+  "type": "Lamb",
+  "params": {
+    "lr": 1e-3,
+    "betas": [0.9, 0.999],
+    "eps": 1e-6,
+    "weight_decay": 0.01,
+    "bias_correction": true,
+    "max_coeff": 10.0,
+    "min_coeff": 0.01
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate. |
+| `betas` | [float, float] | `[0.9, 0.999]` | Adam moment coefficients. |
+| `eps` | float | `1e-6` | Numerical stability term. |
+| `weight_decay` | float | `0.0` | L2 penalty. |
+| `bias_correction` | boolean | `true` | Apply bias correction to moment estimates. |
+| `max_coeff` | float | `10.0` | Upper bound on the layer-wise scaling coefficient. |
+| `min_coeff` | float | `0.01` | Lower bound on the layer-wise scaling coefficient. |
+
+**Use `Lamb` when:** training BERT-style models with very large global batch sizes (e.g., 32K or larger), where Adam often diverges.
+
+</Accordion>
+
+<Accordion title="OneBitAdam">
+
+1-bit Adam compresses gradient communication to 1 bit after a warmup phase, drastically reducing all-reduce communication volume. Effective on bandwidth-limited clusters.
+
+<Note>
+During the warmup phase (`freeze_step` steps), standard Adam runs and variance is accumulated. After warmup, variance is frozen and 1-bit compression is applied.
+</Note>
+
+```json
+"optimizer": {
+  "type": "OneBitAdam",
+  "params": {
+    "lr": 1e-3,
+    "betas": [0.8, 0.999],
+    "eps": 1e-8,
+    "weight_decay": 3e-7,
+    "freeze_step": 400,
+    "cuda_aware": false,
+    "comm_backend_name": "nccl"
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate. |
+| `betas` | [float, float] | `[0.8, 0.999]` | Adam moment coefficients. |
+| `eps` | float | `1e-8` | Numerical stability term. |
+| `weight_decay` | float | `0.0` | L2 penalty. |
+| `freeze_step` | integer | `100000` | Number of warmup steps before 1-bit compression is applied. |
+| `cuda_aware` | boolean | `false` | Enable CUDA-Aware MPI communication (requires CUDA-Aware MPI library). |
+| `comm_backend_name` | string | `"nccl"` | Communication backend: `"nccl"` or `"mpi"`. |
+
+**Use `OneBitAdam` when:** communication is the training bottleneck (typical on large Ethernet-connected clusters) and model size is moderate enough to complete warmup efficiently.
+
+</Accordion>
+
+<Accordion title="ZeroOneAdam (0/1 Adam)">
+
+0/1 Adam extends 1-bit Adam with adaptive variance freezing and 1-bit synchronization over optimizer states. This further reduces communication and allows more aggressive local optimizer steps.
+
+```json
+"optimizer": {
+  "type": "ZeroOneAdam",
+  "params": {
+    "lr": 1e-3,
+    "weight_decay": 0.01,
+    "bias_correction": false,
+    "var_freeze_step": 1000,
+    "var_update_scaler": 16,
+    "local_step_scaler": 1000,
+    "local_step_clipper": 16,
+    "cuda_aware": false,
+    "comm_backend_name": "nccl"
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate. |
+| `weight_decay` | float | `0.0` | L2 penalty. |
+| `bias_correction` | boolean | `true` | Apply bias correction. |
+| `var_freeze_step` | integer | `100000` | Latest step to update variance. |
+| `var_update_scaler` | integer | `16` | Interval for updating variance. |
+| `local_step_scaler` | integer | `32768` | Interval to scale local steps according to the learning rate policy. |
+| `local_step_clipper` | integer | `16` | Maximum interval for local steps with learning rate policy. |
+| `cuda_aware` | boolean | `false` | Enable CUDA-Aware MPI communication. |
+| `comm_backend_name` | string | `"nccl"` | Communication backend: `"nccl"` or `"mpi"`. |
+
+**Use `ZeroOneAdam` when:** 1-bit Adam is already working well and you want further communication reduction through local optimizer steps.
+
+</Accordion>
+
+<Accordion title="OneBitLamb">
+
+1-bit LAMB applies the same 1-bit gradient compression idea to the LAMB optimizer, enabling large-batch training with reduced communication.
+
+```json
+"optimizer": {
+  "type": "OneBitLamb",
+  "params": {
+    "lr": 11e-3,
+    "weight_decay": 0.01,
+    "bias_correction": false,
+    "max_coeff": 0.3,
+    "min_coeff": 0.01,
+    "freeze_step": 1000,
+    "cuda_aware": false,
+    "comm_backend_name": "nccl",
+    "coeff_beta": 0.9,
+    "factor_max": 4.0,
+    "factor_min": 0.5,
+    "factor_threshold": 0.1
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate. |
+| `weight_decay` | float | `0.0` | L2 penalty. |
+| `bias_correction` | boolean | `true` | Apply bias correction. |
+| `max_coeff` | float | `10.0` | Upper bound for the LAMB scaling coefficient during warmup. |
+| `min_coeff` | float | `0.01` | Lower bound for the LAMB scaling coefficient during warmup. |
+| `freeze_step` | integer | `100000` | Warmup steps before 1-bit compression begins. |
+| `cuda_aware` | boolean | `false` | Enable CUDA-Aware MPI communication. |
+| `comm_backend_name` | string | `"nccl"` | Communication backend. |
+| `coeff_beta` | float | `0.9` | EMA coefficient for the frozen LAMB coefficient estimate. |
+| `factor_max` | float | `4.0` | Maximum scaling factor applied to the frozen coefficient during compression. |
+| `factor_min` | float | `0.5` | Minimum scaling factor applied to the frozen coefficient during compression. |
+| `factor_threshold` | float | `0.1` | Maximum allowed fluctuation of the scaling factor between steps. |
+
+**Use `OneBitLamb` when:** training BERT-scale models with large batches on bandwidth-limited clusters where standard LAMB communication is the bottleneck.
+
+</Accordion>
+
+<Accordion title="Muon">
+
+Muon (Momentum + Orthogonalization Update) applies Nesterov momentum followed by orthogonalization via Newton-Schulz iteration to weight matrices. Non-matrix parameters (biases, embeddings, norms) are updated with a separate Adam optimizer.
+
+<Tip>
+Muon is compatible with ZeRO Stages 1, 2, and 3. For ZeRO Stage 3 with NVMe offloading, set `save_muon_momentum_buffer_in_memory: true` to keep the momentum buffer in GPU/CPU memory.
+</Tip>
+
+```json
+"optimizer": {
+  "type": "Muon",
+  "params": {
+    "lr": 1e-3,
+    "momentum": 0.9,
+    "weight_decay": 0.0,
+    "muon_lr": 1e-3
+  }
+},
+"zero_optimization": {
+  "stage": 3,
+  "save_muon_momentum_buffer_in_memory": true
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr` | float | required | Learning rate for the Adam sub-optimizer (non-matrix parameters). |
+| `momentum` | float | `0.9` | Momentum coefficient for the Muon update on matrix parameters. |
+| `weight_decay` | float | `0.0` | L2 penalty. |
+| `muon_lr` | float | `lr` | Learning rate for the Muon update on matrix parameters. Defaults to `lr` when not set. |
+
+DeepSpeed automatically determines which parameters receive the Muon update vs. the Adam update based on tensor shape and name.
+
+**Use `Muon` when:** experimenting with recent optimizer research for large language model pre-training, particularly when looking for alternatives to AdamW.
+
+</Accordion>
+
+</AccordionGroup>
+
+---
+
+## FusedAdam
+
+For CUDA devices, DeepSpeed uses a fused Adam kernel by default when `type` is `"Adam"` or `"AdamW"` and `torch_adam` is `false`. The fused kernel performs all Adam computation in a single CUDA kernel launch, reducing memory bandwidth and kernel launch overhead.
+
+```python
+# FusedAdam is selected automatically — no extra configuration needed.
+# To force the PyTorch reference implementation, set:
+"optimizer": {
+  "type": "Adam",
+  "params": {
+    "torch_adam": true
+  }
+}
+```
+
+<Note>
+`FusedAdam` is built as a JIT-compiled DeepSpeed op. If CUDA compilation fails, DeepSpeed falls back to `torch.optim.Adam` automatically.
+</Note>
+
+---
+
+## Learning rate schedulers
+
+DeepSpeed calls `scheduler.step()` at every training step. Configure the scheduler alongside the optimizer:
+
+```json
+"scheduler": {
+  "type": "<SchedulerName>",
+  "params": { ... }
+}
+```
+
+<AccordionGroup>
+
+<Accordion title="WarmupLR">
+
+Linear warmup from `warmup_min_lr` to `warmup_max_lr` over `warmup_num_steps` steps. The learning rate stays at `warmup_max_lr` after warmup completes.
+
+```json
+"scheduler": {
+  "type": "WarmupLR",
+  "params": {
+    "warmup_min_lr": 0,
+    "warmup_max_lr": 3e-4,
+    "warmup_num_steps": 1000,
+    "warmup_type": "linear"
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `warmup_min_lr` | float | `0` | Starting learning rate. |
+| `warmup_max_lr` | float | `0.001` | Target learning rate after warmup. |
+| `warmup_num_steps` | integer | `1000` | Number of steps for linear warmup. |
+| `warmup_type` | string | `"linear"` | Warmup curve shape: `"linear"` or `"cosine"`. |
+
+</Accordion>
+
+<Accordion title="WarmupDecayLR">
+
+Linear warmup followed by linear decay to zero. Commonly used for language model pre-training.
+
+```json
+"scheduler": {
+  "type": "WarmupDecayLR",
+  "params": {
+    "warmup_min_lr": 0,
+    "warmup_max_lr": 3e-4,
+    "warmup_num_steps": 1000,
+    "total_num_steps": 100000,
+    "warmup_type": "linear"
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `warmup_min_lr` | float | `0` | Starting learning rate. |
+| `warmup_max_lr` | float | `0.001` | Peak learning rate (end of warmup). |
+| `warmup_num_steps` | integer | `1000` | Steps for the warmup phase. |
+| `total_num_steps` | integer | required | Total training steps (used for the decay slope). |
+| `warmup_type` | string | `"linear"` | Warmup curve shape: `"linear"` or `"cosine"`. |
+
+</Accordion>
+
+<Accordion title="OneCycle">
+
+Implements the 1cycle learning rate policy: a single cycle of linear warmup followed by linear (or cosine) decay.
+
+```json
+"scheduler": {
+  "type": "OneCycle",
+  "params": {
+    "cycle_min_lr": 1e-4,
+    "cycle_max_lr": 3e-4,
+    "decay_lr_rate": 1e-3,
+    "cycle_first_step_size": 1000,
+    "cycle_second_step_size": 1000,
+    "decay_step_size": 1000,
+    "cycle_momentum": true,
+    "cycle_min_mom": 0.85,
+    "cycle_max_mom": 0.95,
+    "decay_mom_rate": 0.0,
+    "last_batch_iteration": -1
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `cycle_min_lr` | float | `1e-4` | Minimum learning rate in the cycle. |
+| `cycle_max_lr` | float | `3e-4` | Peak learning rate in the cycle. |
+| `decay_lr_rate` | float | `1e-3` | Learning rate at the end of the decay phase. |
+| `cycle_first_step_size` | integer | `1000` | Steps in the first (increasing) half of the cycle. |
+| `cycle_second_step_size` | integer | `1000` | Steps in the second (decreasing) half of the cycle. |
+| `decay_step_size` | integer | `1000` | Steps in the post-cycle decay phase. |
+
+</Accordion>
+
+<Accordion title="LRRangeTest">
+
+Linearly increases the learning rate from a minimum to a maximum over a specified number of steps. Used to find a good learning rate range before training.
+
+```json
+"scheduler": {
+  "type": "LRRangeTest",
+  "params": {
+    "lr_range_test_min_lr": 1e-4,
+    "lr_range_test_step_size": 1000,
+    "lr_range_test_step_rate": 1.0,
+    "lr_range_test_staircase": false
+  }
+}
+```
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `lr_range_test_min_lr` | float | `1e-4` | Starting learning rate. |
+| `lr_range_test_step_size` | integer | `1000` | Number of steps per staircase (when `staircase` is `true`). |
+| `lr_range_test_step_rate` | float | `1.0` | Multiplicative factor applied at each step. |
+| `lr_range_test_staircase` | boolean | `false` | Use discrete staircase steps instead of continuous increase. |
+
+</Accordion>
+
+</AccordionGroup>
+
+---
+
+## Optimizer selection guide
+
+| Scenario | Recommended optimizer |
+|---|---|
+| General transformer training | `AdamW` |
+| Large-batch BERT pre-training (batch ≥ 32K) | `Lamb` |
+| Bandwidth-limited cluster, moderate model | `OneBitAdam` |
+| Bandwidth-limited cluster, large batch | `OneBitLamb` |
+| Further communication reduction beyond 1-bit | `ZeroOneAdam` |
+| Exploring modern optimizer research | `Muon` |
+| CPU-only training with ZeRO offload | `AdamW` + `offload_optimizer` + `DeepSpeedCPUAdam` |
+
+<Tip>
+When using CPU offloading (`offload_optimizer.device: "cpu"`), DeepSpeed automatically selects `DeepSpeedCPUAdam`, a vectorized CPU Adam implementation that is significantly faster than the PyTorch reference on modern CPUs with AVX-512.
+</Tip>
